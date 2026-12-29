@@ -8,33 +8,37 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKBOOK = ROOT / "Kinetic-Cut.ods"
-MODULE = "Basic/Standard/Studio.xml"
-SOURCE = ROOT / "src" / "Studio.bas"
+MODULES = ("Studio", "Mpeg")
 OUTPUT = ROOT / "dist" / WORKBOOK.name
 
 
 def build(check=False):
-    source = SOURCE.read_text(encoding="utf-8")
+    updated = {}
     with ZipFile(WORKBOOK) as template:
-        existing = template.read(MODULE)
+        for name in MODULES:
+            filename = f"Basic/Standard/{name}.xml"
+            source = (ROOT / "src" / f"{name}.bas").read_text(encoding="utf-8")
+            existing = template.read(filename)
+            if check:
+                if ET.fromstring(existing).text != source:
+                    raise SystemExit(f"The workbook and src/{name}.bas differ.")
+                continue
+            prefix, delimiter, _ = existing.partition(b'script:language="StarBasic">')
+            if not delimiter:
+                raise ValueError("Unexpected Basic module header")
+            body = escape(source, {'"': "&quot;", "'": "&apos;"}).encode()
+            updated[filename] = prefix + delimiter + body + b"</script:module>"
+            if ET.fromstring(updated[filename]).text != source:
+                raise ValueError("Module failed XML round trip")
         if check:
-            if ET.fromstring(existing).text != source:
-                raise SystemExit("The workbook and src/Studio.bas differ.")
-            print("Basic source matches the workbook.")
+            print("Basic sources match the workbook.")
             return
-        prefix, delimiter, _ = existing.partition(b'script:language="StarBasic">')
-        if not delimiter:
-            raise ValueError("Unexpected Basic module header")
-        body = escape(source, {'"': "&quot;", "'": "&apos;"}).encode()
-        updated = prefix + delimiter + body + b"</script:module>"
-        if ET.fromstring(updated).text != source:
-            raise ValueError("Module failed XML round trip")
         OUTPUT.parent.mkdir(exist_ok=True)
         with ZipFile(OUTPUT, "w") as out:
             # Preserve the original order, compression and native Calc extensions.
             for entry in template.infolist():
-                data = updated if entry.filename == MODULE else template.read(entry)
-                out.writestr(entry, data)
+                data = updated.get(entry.filename)
+                out.writestr(entry, template.read(entry) if data is None else data)
     print(OUTPUT)
 
 

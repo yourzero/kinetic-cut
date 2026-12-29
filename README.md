@@ -2,17 +2,26 @@
 
 Edit video in a LibreOffice Calc spreadsheet on Linux. Each track occupies a row. Each frame gets a column. Even the preview monitor is made of cells.
 
-[Experimental workbook](Kinetic-Cut.ods) · [Latest stable download](https://github.com/yourzero/kinetic-cut/releases/latest/download/Kinetic-Cut.ods) · [Inspect the Basic source](src/Studio.bas) · [View releases](https://github.com/yourzero/kinetic-cut/releases)
+[Experimental workbook](Kinetic-Cut.ods) · [Latest stable download](https://github.com/yourzero/kinetic-cut/releases/latest/download/Kinetic-Cut.ods) · [Editor](src/Studio.bas) · [MPEG codec](src/Mpeg.bas) · [View releases](https://github.com/yourzero/kinetic-cut/releases)
 
-**Experimental build.** LibreOffice Basic blends the video layers, mixes stereo audio, and writes WAV and uncompressed AVI files. The ten-second demo took about four minutes to export as MP4 on our test machine. Straight cuts render much faster than dissolves.
+**Experimental build.** LibreOffice Basic can now encode and decode a small MPEG-1 movie inside Calc. Try the two-second clip below without FFmpeg. For HD delivery, export MP4. The ten-second opening sequence took about four minutes to render at 720p on our test machine.
 
 ![Kinetic Cut in Calc with the media bin on the left, RGB cell preview in the center, inspector on the right and five timeline tracks below](docs/studio.png)
 
-## Run the demo
+## Try MPEG-1 without FFmpeg
 
-You'll need desktop **LibreOffice Calc** on Linux and **FFmpeg** with the `libx264` and AAC encoders. Calc needs access to `ffmpeg`, `ffprobe`, `ffplay` and standard Linux utilities on its PATH. The workbook includes two video clips and a synthetic wind track.
+Use desktop **LibreOffice Calc** on Linux with standard shell utilities including `base64` and `mv`. **Review the macros before enabling them.** The editor runs local commands. Open a fresh copy so you can experiment freely.
 
-**Review the macros before enabling them.** The workbook runs local commands to read media, generate previews, play audio and write MP4 files. Only enable macros for a copy you trust.
+1. On **Studio**, double-click **NEW CUT**. This clears the opening sequence and bin. **UNDO** can restore them.
+2. Double-click **+ DEMO** between the bin arrows, then **+ PLACE** in the inspector. This loads *Crossing*, a 48-frame excerpt encoded by Calc.
+3. Set **OUTPUT PATH** to an unused filename such as `~/crossing.mpg`. Double-click **EXPORT** and wait for **SAVED**.
+4. To edit the result, double-click **NEW CUT** and drag the saved movie onto **MEDIA BIN**. Set **In** to `12` and **Length** to `24`, then double-click **+ PLACE** for the middle second.
+
+Double-click **PLAY 3 s** to preview. Calc prepares the frames first, which can take longer than playback. The sound goes to `ffplay` if present or `aplay` from ALSA otherwise. Neither player is needed to export.
+
+## Run the 720p demo
+
+The opening sequence uses embedded MP4 clips and a synthetic wind track. General media import and MP4 export require `ffmpeg` and `ffprobe` on Calc’s PATH, with the `libx264` and AAC encoders.
 
 1. Open `Kinetic-Cut.ods` in Calc. Start on **Studio**.
 2. Double-click **HOME**, then **PLAY 3 s**. The preview plays up to three seconds from the current frame.
@@ -21,7 +30,9 @@ You'll need desktop **LibreOffice Calc** on Linux and **FFmpeg** with the `libx2
 
 | Output extension | Result |
 | --- | --- |
-| `.mp4` | H.264 video and AAC audio, encoded and packaged by FFmpeg. |
+| `.mp4` | 1280 × 720 H.264 video and AAC audio, encoded and packaged by FFmpeg. |
+| `.mpg` | 96 × 54 MPEG-1 video and lossless stereo PCM. Basic encodes the monitor composite and writes the program stream. |
+| `.m1v` | The same MPEG-1 pictures as a video-only elementary stream. |
 | `.wav` | Audio only. Basic writes 48 kHz, 16-bit stereo PCM. |
 | `.avi` | Uncompressed 1280 × 720 I420 video with stereo PCM. About 33 MB per second. Basic writes the file and seek index. |
 
@@ -43,6 +54,7 @@ Double-click commands and timeline cells. Type values into the amber fields. The
 
 | Control | What it does |
 | --- | --- |
+| **+ DEMO** | Link the embedded MPEG sample to the bin. Clicking again selects the same entry. |
 | **Lane** | Video lanes 1–3 carry their source audio. V3 appears above V2 and V1. Lanes 4 and 5 are audio only. |
 | **TRIM IN** / **TRIM OUT** | Trim In removes everything before the playhead. Trim Out removes everything after it. Both keep the current frame. |
 | **SPLIT** | Start a second clip at the playhead. Both parts keep their original opacity timing. |
@@ -65,13 +77,21 @@ Calc formulas on **Curves** interpolate the three opacity values for each clip. 
 
 Basic mixes brightness and color samples in YUV. For the monitor, Basic converts the 96 × 54 picture to RGB and writes 15,552 numeric values into the sheet. Three conditional-formatting color scales turn adjacent red, green and blue cells into the image.
 
-FFmpeg decodes each video source separately, normalizes its frame rate, and fits it to the 720p canvas. For standard previews it also downsizes each source. **PROOF 720p** composites first, then averages the covered pixels in Basic. Basic supplies finished video frames in batches of up to 96. Keep temporary space available for the current batch, the decoded audio, the mix and the output file.
+For ordinary video imports, FFmpeg decodes each source separately, normalizes its frame rate, and fits it to the 720p canvas. For standard previews it also downsizes each source. **PROOF 720p** composites first, then averages the covered pixels in Basic. Basic supplies finished video frames in batches of up to 96. Keep temporary space available for the current batch, the decoded audio, the mix and the output file.
+
+### MPEG-1 in Basic
+
+The [codec](src/Mpeg.bas) takes the 96 × 54 YUV frame that feeds the spreadsheet monitor. Each picture is an independent I-frame. Basic averages the color channels into 4:2:0, transforms 8 × 8 blocks with a discrete cosine transform, quantizes the coefficients and writes them in zigzag order. It pads the bottom edge to fit complete blocks. The player displays the original 54 rows.
+
+For `.mpg`, each picture travels with 2,000 pairs of 48 kHz stereo samples. Basic timestamps both streams on the same 90 kHz clock. A small user-data field identifies files the workbook can decode and records the picture size. This lets Calc find a trimmed frame without decompressing the preceding pictures.
+
+**Native import covers this editor’s own MPEG-1 and uncompressed AVI layouts.** Other encoders can use different headers, coding tables or predicted frames. Those files go through FFmpeg. For outside MPEG-1 files, the importer scans packet durations with `ffprobe` and `awk` to keep the last picture. This can slow down large imports. Exporting a 96 × 54 clip as 720p enlarges its pixels. For a full-detail master, keep the original high-resolution media on the timeline.
 
 ### Stereo mixer
 
-At 24 fps, each frame spans exactly 2,000 left/right sample pairs. Basic places the audio from all five tracks, applies clip gain and ramps the two gains across each same-track overlap. It adds the channels separately in floating point, then rounds and clamps the sum to signed 16-bit PCM. Preview, WAV, AVI and the MP4 encoder use the same mix.
+At 24 fps, each frame spans exactly 2,000 left/right sample pairs. Basic places the audio from all five tracks, applies clip gain and ramps the two gains across each same-track overlap. It adds the channels separately in floating point, then rounds and clamps the sum to signed 16-bit PCM. Preview, WAV, AVI, MPG and the MP4 encoder use the same mix.
 
-For standard 48 kHz stereo 16-bit PCM WAV files under 2 GiB, Basic reads the RIFF chunks directly. You can import, edit and export these WAVs without FFmpeg. Larger WAVs and other audio formats use FFmpeg for decoding and conversion to stereo PCM. Playback uses `ffplay`.
+For standard 48 kHz stereo 16-bit PCM WAV files under 2 GiB, Basic reads the RIFF chunks directly. You can import, edit and export these WAVs without FFmpeg. Larger WAVs and other audio formats use FFmpeg for decoding and conversion to stereo PCM.
 
 **Try a one-second audio crossfade.** Put two audio clips longer than one second end to end on lane 4. Select the second clip, set **Fade f** to `24`, then double-click **XFADE**. The second clip moves earlier by 24 frames. Export a WAV to hear the transition.
 
@@ -86,7 +106,7 @@ For standard 48 kHz stereo 16-bit PCM WAV files under 2 GiB, Basic reads the RIF
 
 ## Development
 
-The workbook in this repository doubles as the layout template. Edit [src/Studio.bas](src/Studio.bas), then run `python3 tools/build.py` to embed it in `dist/Kinetic-Cut.ods`. Run `python3 tools/build.py --check` to compare the checked-in workbook with the source.
+The workbook in this repository doubles as the layout template. Edit [Studio.bas](src/Studio.bas) or [Mpeg.bas](src/Mpeg.bas), then run `python3 tools/build.py` to embed it in `dist/Kinetic-Cut.ods`. Run `python3 tools/build.py --check` to compare the checked-in workbook with the source.
 
 The integration test requires Python 3 with LibreOffice’s `uno` module. It runs the workbook macros in a temporary LibreOffice profile. Run it only on a trusted checkout.
 
@@ -95,9 +115,11 @@ python3 tests/verify.py         # Checked-in workbook
 python3 tests/verify.py --dist  # Rebuilt workbook
 python3 tests/test_audio.py     # PCM, crossfades and WAV without FFmpeg
 python3 tests/test_avi.py       # Raw video, sound, timing and index
+python3 tests/test_native_input.py  # AVI round trip without FFmpeg
+python3 tests/test_mpeg.py      # Native MPEG editing and independent decoding
 ```
 
-Allow several minutes for the integration tests. They call the Basic blend function directly, generate video and audio, exercise the drop listener and editor controls, and reopen a saved project. They check every pixel of an 88-frame export, measure audio across a crossfade, and check 197 frames from a 29.97 fps source across two batch boundaries. The workbook itself needs no Python.
+Allow several minutes for the integration tests. They call the Basic blend function directly, generate video and audio, exercise the drop listener and editor controls, and reopen a saved project. They check every pixel of an 88-frame export, measure audio across a crossfade, and check 197 frames from a 29.97 fps source across two batch boundaries. The MPEG test isolates Calc from FFmpeg and captures the WAV sent to a stand-in audio player. The test process uses FFmpeg separately to check decoded picture samples, timestamps, frame counts and audio. The workbook itself needs no Python.
 
 ### Native drop check
 

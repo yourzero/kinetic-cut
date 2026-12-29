@@ -537,16 +537,32 @@ Private Function addSource(pathText As String) As Long
   If ed.media(j)(0)="" Then Exit For
  Next
  If j>32 Then refuse("All 32 bin slots are in use.")
- If waveData(p,bytes)>0 Then
+ Dim idx As Variant
+ idx=mpegIndex(p)
+ n=aviSource(p)
+ If IsArray(idx) Then
+  v=1 : n=UBound(idx,1)+1
+  If LCase(Right(p,4))=".mpg" Then a=1
+ ElseIf n>0 Then
+  v=1 : a=1
+ ElseIf waveData(p,bytes)>0 Then
   a=1 : n=Int(bytes/8000+0.5)
  Else
   workspace
-  probe="test -f " & quoteArg(p) & Chr(10) & "ffprobe -v error -protocol_whitelist file -show_entries stream=codec_type:format=duration -of default=nw=1 " & quoteArg(p) & " >probe"
+  probe="test -f " & quoteArg(p) & Chr(10) & "ffprobe -v error -protocol_whitelist file -show_entries stream=codec_name,codec_type:format=duration -of default=nw=1 " & quoteArg(p) & " >probe"
   executeJob probe
   s=readText("probe")
   If InStr(s,"codec_type=video")>0 Then v=1
   If InStr(s,"codec_type=audio")>0 Then a=1
   If InStr(s,"duration=")>0 Then n=Int(Val(Split(s,"duration=")(1))*rate+0.5)
+  ' Foreign MPEG-1 sequence and program streams can report a duration
+  ' shorter than the last picture. Sum the video clock before rounding.
+  If InStr(s,"codec_name=mpeg1video")>0 Then
+   probe="ffprobe -v error -protocol_whitelist file -select_streams v:0 -show_entries packet=duration_time -of default=nw=1:nk=1 " & quoteArg(p)
+   executeJob probe & " | awk '$1+0>0 {t+=$1; next} {bad=1} END {if (!bad) print t}' >clock"
+   s=readText("clock")
+   If Val(s)>0 Then n=Int(Val(s)*rate+0.5)
+  End If
  End If
  If n<1 Or (a=0 And v=0) Then refuse("Select an audio or video file with a known duration.")
  parts=Split(p,"/")
@@ -601,6 +617,30 @@ Private Function importSource(batch As Boolean) As String
  importSource=msg
 End Function
 
+' The fourth embedded reel is a two-second cut encoded by this workbook.
+' Link it on request so NEW CUT still gives an empty bin.
+Private Sub linkSample()
+ Dim j As Long,cache As Object,n As Long
+ For j=1 To 32
+  If ed.media(j)(0)="" Or ed.media(j)(0)="@3" Then Exit For
+ Next
+ If j>32 Then refuse("All 32 bin slots are in use.")
+ If ed.media(j)(0)="" Then
+  cache=ThisComponent.Sheets.getByName("Reels")
+  Do While cellAt(cache,3,n).String<>""
+   n=n+1
+   If n>64 Then refuse("Invalid MPEG demo data.")
+  Loop
+  If n=0 Then refuse("Missing MPEG demo data.")
+  remember
+  band(ed.db,0,j+50,6,1).setDataArray(Array(Array("@3","Crossing · MPEG-1",48.0,1.0,1.0,CDbl(n))))
+ End If
+ cellAt(ed.db,0,0).Value=0 : cellAt(ed.db,1,0).Value=j : cellAt(ed.db,3,0).Value=(j-1) \ 8
+ readProject
+ inspectClip
+ ed.pending=False
+End Sub
+
 Private Function mediaPath(b As Long,ByRef prep As String) As String
  Dim p As String,k As Long,j As Long,cache As Object,fn As String,num As Integer
  p=ed.media(b)(0)
@@ -615,9 +655,14 @@ Private Function mediaPath(b As Long,ByRef prep As String) As String
     Print #num,cellAt(cache,k,j).String
    Next
    Close #num
-   prep=prep & "base64 -d " & fn & ".b64 > " & fn & Chr(10)
+   If k=3 Then
+    executeJob "base64 -d reel3.b64 > sample.mpg"
+   Else
+    prep=prep & "base64 -d " & fn & ".b64 > " & fn & Chr(10)
+   End If
   End If
   mediaPath=fn
+  If k=3 Then mediaPath=ed.scratch & "/sample.mpg"
  Else
   p=localPath(p)
   If Not FileExists(p) Then refuse("Missing source " & p)
@@ -707,6 +752,11 @@ Private Function decodeLayer(j As Long,first As Long,last As Long,batchStart As 
  Dim src As Long,source As String,filters As String,cmd As String,seekSec As Long
  src=ed.cuts(j)(3)+batchStart+first-ed.cuts(j)(2)
  source=mediaPath(ed.cuts(j)(0),prep)
+ If nativeMpeg(source,src,j,first,last,full,False) Then Exit Function
+ If aviSource(source)>0 Then
+  aviLayer source,src,j,first,last,full
+  Exit Function
+ End If
  cmd="ffmpeg -nostdin -v error -n -threads 2 -protocol_whitelist file"
  ' Keep one second of preroll. The final cut stays on the 24 fps frame grid.
  If src>=48 Then
@@ -865,6 +915,12 @@ End Function
 Private Function decodeAudio(j As Long,src As Long,n As Long,ByRef prep As String,ByRef skip As Long) As String
  Dim source As String,cmd As String,seconds As Long
  source=mediaPath(ed.cuts(j)(0),prep)
+ skip=0
+ If nativeMpeg(source,src,j,0,n-1,False,True) Then Exit Function
+ If aviSource(source)>0 Then
+  aviTrack source,src,j,n
+  Exit Function
+ End If
  cmd="ffmpeg -nostdin -v error -n -threads 2 -protocol_whitelist file"
  ' Always decode from the same point for a given clip. Seeking directly
  ' to the playhead can change AAC samples relative to a full export.
@@ -1043,21 +1099,26 @@ Private Sub writeWords(st As Object,values As Variant)
 End Sub
 
 Private Sub aviStart(n As Long)
- Dim files As Object,videoSize As Long,rect As Long
+ Dim files As Object
  aviCheck n
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
  ed.aviFrames=n
  ed.aviAudio=files.openFileRead(ConvertToURL(ed.scratch & "/mix.pcm"))
  If ed.aviAudio.getLength()<>n*8000& Then refuse("Audio length does not match the AVI timeline.")
  ed.aviOut=files.openFileWrite(ConvertToURL(ed.scratch & "/movie.avi"))
+ aviHeader ed.aviOut,n
+End Sub
+
+Private Sub aviHeader(st As Object,n As Long)
+ Dim videoSize As Long,rect As Long
  videoSize=1382400 : rect=1280+720*65536
- writeWords ed.aviOut,Array("RIFF",324+n*1390448,"AVI ","LIST",292,"hdrl")
- writeWords ed.aviOut,Array("avih",56,41667,1390416*24,0,272,n,0,2,videoSize,1280,720,0,0,0,0)
- writeWords ed.aviOut,Array("LIST",116,"strl","strh",56,"vids","I420",0,0,0,1,24,0,n,videoSize,-1,0,0,rect)
- writeWords ed.aviOut,Array("strf",40,40,1280,720,1+12*65536,"I420",videoSize,0,0,0,0)
- writeWords ed.aviOut,Array("LIST",92,"strl","strh",56,"auds",0,0,0,0,4,192000,0,n*2000&,8000,-1,4,0,0)
- writeWords ed.aviOut,Array("strf",16,1+2*65536,48000,192000,4+16*65536)
- writeWords ed.aviOut,Array("LIST",4+n*1390416,"movi")
+ writeWords st,Array("RIFF",324+n*1390448,"AVI ","LIST",292,"hdrl")
+ writeWords st,Array("avih",56,41667,1390416*24,0,272,n,0,2,videoSize,1280,720,0,0,0,0)
+ writeWords st,Array("LIST",116,"strl","strh",56,"vids","I420",0,0,0,1,24,0,n,videoSize,-1,0,0,rect)
+ writeWords st,Array("strf",40,40,1280,720,1+12*65536,"I420",videoSize,0,0,0,0)
+ writeWords st,Array("LIST",92,"strl","strh",56,"auds",0,0,0,0,4,192000,0,n*2000&,8000,-1,4,0,0)
+ writeWords st,Array("strf",16,1+2*65536,48000,192000,4+16*65536)
+ writeWords st,Array("LIST",4+n*1390416,"movi")
 End Sub
 
 Private Sub aviAppend(batchStart As Long,length As Long)
@@ -1078,15 +1139,19 @@ Private Sub aviAppend(batchStart As Long,length As Long)
  Next
 End Sub
 
-Private Sub aviFinish(dest As String)
+Private Sub aviIndex(st As Object,n As Long)
  Dim k As Long,offset As Long
- writeWords ed.aviOut,Array("idx1",ed.aviFrames*32&)
+ writeWords st,Array("idx1",n*32&)
  ' Offsets start at the movi identifier. Every I420 frame can be sought independently.
  offset=4
- For k=1 To ed.aviFrames
-  writeWords ed.aviOut,Array("00db",16,offset,1382400,"01wb",16,offset+1382408,8000)
+ For k=1 To n
+  writeWords st,Array("00db",16,offset,1382400,"01wb",16,offset+1382408,8000)
   offset=offset+1390416
  Next
+End Sub
+
+Private Sub aviFinish(dest As String)
+ aviIndex ed.aviOut,ed.aviFrames
  ed.aviAudio.closeInput()
  ed.aviOut.closeOutput()
  ed.aviAudio=Nothing : ed.aviOut=Nothing
@@ -1094,11 +1159,198 @@ Private Sub aviFinish(dest As String)
  publishFile "movie.avi",dest
 End Sub
 
+' Only accept the exact two-stream AVI layout written here. The same header
+' and index builders serve the reader and the writer, including every offset.
+Private Function aviMatches(st As Object,expected As Object,n As Long) As Boolean
+ Dim got() As Byte,want() As Byte,i As Long
+ If st.readBytes(got(),n)<>n Then Exit Function
+ If expected.readBytes(want(),n)<>n Then Exit Function
+ For i=0 To n-1
+  If got(i)<>want(i) Then Exit Function
+ Next
+ aviMatches=True
+End Function
+
+Private Function aviSource(path As String) As Long
+ Dim files As Object,st As Object,expected As Object,n As Long,size As Double
+ If LCase(Right(path,4))<>".avi" Then Exit Function
+ On Error GoTo done
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ st=files.openFileRead(ConvertToURL(path))
+ size=st.getLength()
+ If size<1390780 Or size>2147483647 Then GoTo done
+ n=(CLng(size)-332) \ 1390448
+ If n>1544 Or size<>332+n*1390448 Then GoTo done
+ expected=CreateUnoService("com.sun.star.io.Pipe")
+ aviHeader expected,n
+ If Not aviMatches(st,expected,324) Then GoTo done
+ st.seek(324+n*1390416)
+ aviIndex expected,n
+ If aviMatches(st,expected,8+n*32&) Then aviSource=n
+done:
+ On Error Resume Next
+ st.closeInput()
+ expected.closeOutput()
+ expected.closeInput()
+End Function
+
+' Check each requested chunk before reading samples. Offsets derive from
+' frame numbers and fixed sizes, never from externally supplied pointers.
+Private Sub aviSeek(st As Object,frame As Long,kind As String)
+ Dim p As Long,size As Long,buf() As Byte
+ If frame<0 Or frame>=1544 Then refuse("AVI frame outside the source.")
+ p=324+frame*1390416 : size=1382400
+ If kind="01wb" Then p=p+1382408 : size=8000
+ st.seek(p)
+ If st.readBytes(buf(),8)<>8 Then refuse("Incomplete AVI source.")
+ If fourCC(buf(),0)<>kind Or readLE(buf(),4,4)<>size Then refuse("Unexpected AVI chunk at frame " & frame)
+End Sub
+
+' Fast monitor samples pixel centers. PROOF requests the complete frame
+' and uses the shared area scaler after compositing.
+Private Sub aviPreview(st As Object,out As Object)
+ Dim plane As Long,row As Long,x As Long,w As Long,h As Long,p As Long,offset As Long
+ Dim sample(95) As Long,scan() As Byte,preview(15551) As Byte
+ offset=st.getPosition()
+ For plane=0 To 2
+  w=640 : h=360
+  If plane=0 Then w=1280 : h=720
+  For x=0 To 95
+   sample(x)=((2*x+1)*w) \ 192
+  Next
+  For row=0 To 53
+   st.seek(offset+(((2*row+1)*h) \ 108)*w)
+   If st.readBytes(scan(),w)<>w Then refuse("Incomplete AVI preview.")
+   For x=0 To 95
+    preview(p)=scan(sample(x)) And 255 : p=p+1
+   Next
+  Next
+  offset=offset+w*h
+ Next
+ out.writeBytes(preview())
+End Sub
+
+Private Sub aviLayer(path As String,src As Long,j As Long,first As Long,last As Long,full As Boolean)
+ Dim files As Object,st As Object,out As Object,buf() As Byte,k As Long,i As Long
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ st=files.openFileRead(ConvertToURL(path))
+ For k=first To last
+  aviSeek st,src+k-first,"00db"
+  out=files.openFileWrite(ConvertToURL(framePath("layer" & j & "_",k)))
+  If full Then
+   For i=1 To 24
+    If st.readBytes(buf(),57600)<>57600 Then refuse("Incomplete AVI picture.")
+    out.writeBytes(buf())
+   Next
+  Else
+   aviPreview st,out
+  End If
+  out.closeOutput()
+ Next
+ st.closeInput()
+End Sub
+
+Private Sub aviTrack(path As String,src As Long,j As Long,n As Long)
+ Dim files As Object,st As Object,out As Object,buf() As Byte,k As Long
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ st=files.openFileRead(ConvertToURL(path))
+ out=files.openFileWrite(ConvertToURL(ed.scratch & "/track" & j & ".pcm"))
+ For k=0 To n-1
+  aviSeek st,src+k,"01wb"
+  If st.readBytes(buf(),8000)<>8000 Then refuse("Incomplete AVI audio.")
+  out.writeBytes(buf())
+ Next
+ out.closeOutput()
+ st.closeInput()
+End Sub
+
 Private Sub aviClose()
  On Error Resume Next
  ed.aviAudio.closeInput()
  ed.aviOut.closeOutput()
  ed.aviAudio=Nothing : ed.aviOut=Nothing
+End Sub
+
+' Read only pictures from the requested trim. The MPEG module checks offsets,
+' packet sizes, channel layout and the encoder signature before native reads.
+Private Function nativeMpeg(path As String,src As Long,j As Long,first As Long,last As Long,full As Boolean,audioOnly As Boolean) As Boolean
+ Dim entries As Variant,files As Object,st As Object,out As Object,k As Long,f As Long
+ Dim packet As Variant,pixels As Variant
+ entries=mpegIndex(path)
+ If Not IsArray(entries) Then Exit Function
+ If src<0 Or src+last-first>UBound(entries,1) Then refuse("Trim exceeds the MPEG source.")
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ st=files.openFileRead(ConvertToURL(path))
+ If audioOnly Then
+  If LCase(Right(path,4))<>".mpg" Then refuse("M1V has no audio track.")
+  out=files.openFileWrite(ConvertToURL(ed.scratch & "/track" & j & ".pcm"))
+ End If
+ For k=first To last
+  f=src+k-first
+  If audioOnly Then
+   st.seek(entries(f,0)+entries(f,1)+21)
+   psStereo st,out
+  Else
+   If last>first And (k-first) Mod 4=0 Then renderProgress k-first,last-first+1
+   st.seek(entries(f,0))
+   packet=readSamples(st,entries(f,1))
+   pixels=mpegPixels(packet)
+   If Not IsArray(pixels) Then refuse("Invalid MPEG picture at source frame " & f)
+   out=files.openFileWrite(ConvertToURL(framePath("layer" & j & "_",k)))
+   If full Then
+    mpegExpand pixels,out
+   Else
+    out.writeBytes(pixels)
+   End If
+   out.closeOutput()
+  End If
+ Next
+ If audioOnly Then out.closeOutput()
+ st.closeInput()
+ nativeMpeg=True
+End Function
+
+' Render exactly the 96 x 54 monitor composite. The .m1v elementary stream
+' carries pictures alone. The .mpg program stream adds lossless stereo.
+Private Sub renderMpeg(files As Object,n As Long,dest As String,order() As Long,count As Long,curves() As Variant)
+ Dim packed As Boolean,st As Object,sound As Object,src As Object,k As Long
+ Dim batchStart As Long,length As Long,data As Variant,video As Variant
+ packed=(LCase(Right(dest,4))=".mpg")
+ st=files.openFileWrite(ConvertToURL(ed.scratch & "/mpeg"))
+ If packed Then
+  renderAudio 0,n
+  sound=files.openFileRead(ConvertToURL(ed.scratch & "/mix.pcm"))
+  psStart st,n
+ End If
+ For batchStart=0 To n-1 Step 24
+  length=low(24,n-batchStart)
+  renderProgress batchStart,n
+  composeBatch files,batchStart,length,0,False,order(),count,curves()
+  For k=0 To length-1
+   If k Mod 4=0 Then
+    notice "MPEG-1","Encoding in Basic    /    96 × 54    /    frame " & (batchStart+k+1) & " of " & n
+    ThisComponent.unlockControllers()
+    Wait 1
+    ThisComponent.lockControllers()
+   End If
+   src=files.openFileRead(ConvertToURL(framePath("out",k)))
+   data=readSamples(src,15552)
+   src.closeInput()
+   video=mpegPicture(data,batchStart+k,n)
+   If packed Then
+    psFrame st,sound,batchStart+k,video
+   Else
+    st.writeBytes(video)
+   End If
+  Next
+  executeJob "rm -f layer*.raw out*.raw"
+ Next
+ If packed Then
+  psFinish st
+  sound.closeInput()
+ End If
+ st.closeOutput()
+ publishFile "mpeg",dest
 End Sub
 
 Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
@@ -1116,6 +1368,10 @@ Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
   Exit Sub
  End If
  count=videoStack(fromF,n,order(),curves())
+ If full And (LCase(Right(dest,4))=".mpg" Or LCase(Right(dest,4))=".m1v") Then
+  renderMpeg files,n,dest,order(),count,curves()
+  Exit Sub
+ End If
  If mode="proof" Then
   composeBatch files,fromF,1,fromF,True,order(),count,curves()
   Exit Sub
@@ -1246,7 +1502,10 @@ Private Sub monitor(play As Boolean,proof As Boolean)
  End If
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
  If play Then
-  Shell("/bin/sh",0,"-c " & Chr(34) & "ffplay -loglevel quiet -nodisp -autoexit -i " & quoteArg(ed.scratch & "/sound.wav") & Chr(34),False)
+  Dim soundFile As String,player As String
+  soundFile=quoteArg(ed.scratch & "/sound.wav")
+  player="if command -v ffplay >/dev/null; then exec ffplay -loglevel quiet -nodisp -autoexit -i " & soundFile & "; else exec aplay -q " & soundFile & "; fi"
+  Shell("/bin/sh",0,"-c " & Chr(34) & player & Chr(34),False)
  End If
  started=CDbl(GetSystemTicks())
  Do
@@ -1455,6 +1714,7 @@ Function ClickCell(target As Object) As Boolean
      cmd="bin" : v=(y-3) \ 5
     ElseIf y<48 Then
      If x<4 Then cmd="binback"
+     If x>=4 And x<8 Then cmd="sample"
      If x>=8 Then cmd="binnext"
     End If
    ElseIf x>=300 Then
@@ -1545,9 +1805,9 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
   Select Case LCase(Right(dest,4))
   Case ".avi"
    aviCheck ed.span
-  Case ".mp4",".wav"
+  Case ".mp4",".wav",".mpg",".m1v"
   Case Else
-   refuse("Use an output path ending in .mp4, .avi or .wav.")
+   refuse("Use an output path ending in .mp4, .mpg, .m1v, .avi or .wav.")
   End Select
   If FileExists(dest) Then refuse("File already exists. Choose another output name.")
   validate
@@ -1561,6 +1821,10 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
    renderCut 0,ed.span,"export",dest
   End If
   tag="SAVED" : result=stamp(ed.span) & "    /    " & dest
+ Case "sample"
+  linkSample
+  result="Crossing    /    48 frames with sound. Set start and lane, then double-click PLACE."
+  tag="LOADED"
  Case "import","batch"
   result=importSource(cmd="batch")
   tag="LOADED"

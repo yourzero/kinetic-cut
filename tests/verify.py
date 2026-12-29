@@ -111,6 +111,10 @@ def structure(workbook):
         assert archive.testzip() is None
         module = ET.fromstring(archive.read("Basic/Standard/Studio.xml")).text
         assert module == (ROOT / "src" / "Studio.bas").read_text(encoding="utf-8")
+        codec = ET.fromstring(archive.read("Basic/Standard/Mpeg.xml")).text
+        assert codec == (ROOT / "src" / "Mpeg.bas").read_text(encoding="utf-8")
+        assert b'library:name="Mpeg"' in archive.read("Basic/Standard/script-lb.xml")
+        assert b"Basic/Standard/Mpeg.xml" in archive.read("META-INF/manifest.xml")
         # Both compositing and soundtrack mixing belong to Basic.
         for effect in (
             "alphamerge",
