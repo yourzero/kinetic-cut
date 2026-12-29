@@ -616,102 +616,268 @@ Private Function mediaPath(b As Long,ByRef prep As String) As String
  End If
 End Function
 
-Private Sub alphaFile(j As Long,offset As Long,n As Long)
- Dim files As Object,st As Object,raw() As Byte,values As Variant,k As Long,z As Variant
- values=band(ed.cv,12+offset,j+2,n,1).getDataArray()
- ReDim raw(n-1)
- For k=0 To n-1
-  z=values(0)(k)
-  If Not IsNumeric(z) Then refuse("Invalid opacity on Curves, clip " & j & ", frame " & (offset+k))
-  If z<0 Or z>100 Then refuse("Opacity must be 0 to 100 on Curves.")
-  raw(k)=CInt(CDbl(z)*255/100)
+' Read each clip's Calc opacity formulas once, before any frame is decoded.
+' Later clips on a lane are above earlier clips. V3 is above V2 and V1.
+Private Function videoStack(fromF As Long,n As Long,order() As Long,curves() As Variant) As Long
+ Dim j As Long,k As Long,i As Long,count As Long,key(48) As Long,l As Long,r As Long,first As Long
+ Dim row As Variant,weights() As Double,z As Variant
+ For j=1 To 48
+  If ed.cuts(j)(0)<>"" And ed.cuts(j)(1)<=3 Then
+   first=ed.cuts(j)(2)
+   l=high(fromF,first) : r=low(fromF+n,first+ed.cuts(j)(4))
+   If l<r Then
+    row=band(ed.cv,12+l-first,j+2,r-l,1).getDataArray()
+    ReDim weights(r-l-1)
+    For k=0 To r-l-1
+     z=row(0)(k)
+     If Not IsNumeric(z) Then refuse("Invalid opacity on Curves, clip " & j & ", frame " & (l-first+k))
+     If z<0 Or z>100 Then refuse("Opacity must be 0 to 100 on Curves.")
+     weights(k)=CDbl(z)/100
+    Next
+    curves(j)=weights()
+    key(j)=ed.cuts(j)(1)*capacity+first
+    count=count+1 : i=count
+    Do While i>1
+     If key(order(i-1))<key(j) Then Exit Do
+     order(i)=order(i-1) : i=i-1
+    Loop
+    order(i)=j
+   End If
+  End If
  Next
- files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
- st=files.openFileWrite(ConvertToURL(ed.scratch & "/alpha" & j))
- st.writeBytes(raw())
+ videoStack=count
+End Function
+
+' UNO exposes signed octets. Convert both samples to 0..255 before blending.
+' Uniform alpha applies equally to luma and chroma, including subsampled planes.
+Function blendSamples(bottom As Variant,top As Variant,weight As Double) As Variant
+ Dim i As Long,keep As Double
+ keep=1-weight
+ For i=0 To UBound(bottom)
+  bottom(i)=(bottom(i) And 255)*keep+(top(i) And 255)*weight
+ Next
+ blendSamples=bottom
+End Function
+
+Private Function readSamples(st As Object,n As Long) As Variant
+ Dim data() As Byte
+ If st.readBytes(data(),n)<>n Then refuse("Incomplete decoded video frame.")
+ readSamples=data()
+End Function
+
+Private Function framePath(prefix As String,k As Long) As String
+ framePath=ed.scratch & "/" & prefix & Right("0000" & k,4) & ".raw"
+End Function
+
+' Limited-range YUV black is Y=16, U=V=128. Reuse this plate for gaps and fades.
+Private Sub blackPlate(files As Object,full As Boolean)
+ Dim st As Object,i As Long,blockSize As Long,blocks As Long,raw() As Byte
+ If FileExists(ed.scratch & "/black") Then Exit Sub
+ st=files.openFileWrite(ConvertToURL(ed.scratch & "/black"))
+ blockSize=5184 : blocks=1
+ If full Then blockSize=9216 : blocks=100
+ ReDim raw(blockSize-1)
+ For i=0 To blockSize-1
+  raw(i)=16
+ Next
+ For i=1 To blocks
+  st.writeBytes(raw())
+ Next
+ For i=0 To blockSize-1
+  raw(i)=128
+ Next
+ blocks=2 : If full Then blocks=50
+ For i=1 To blocks
+  st.writeBytes(raw())
+ Next
  st.closeOutput()
 End Sub
 
-' Shared renderer. Frame intervals are [start, end). Each frame spans 2000 audio samples.
-Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
- Dim graph As String,prep As String,cmd As String,inputs As String,vLast As String,aList As String
- Dim indexIn As Long,na As Long,j As Long,k As Long,b As Long,tr As Long,ofst As Long,l As Long,r As Long
- Dim beg As Long,finish As Long,dur As Long,delay As Long,src As Long,source As String,sz As String
- Dim v As Boolean,a As Boolean,more As String,outOpt As String,ad As String,fi As Long,fo As Long
- Dim useAudio As Boolean,done(48) As Boolean,fmt As String,lab As String,nl As String
- workspace
- ThisComponent.calculateAll()
- useAudio=(mode<>"still")
- sz="1280:720" : nl=Chr(10)
- graph="color=c=black:s=1280x720:r=24,trim=end_frame=" & n & ",format=yuv420p[v0];"
- vLast="[v0]"
- If useAudio Then
-  graph=graph & "anullsrc=r=48000:cl=stereo,atrim=end_sample=" & n*2000& & "[bed];"
-  aList="[bed]" : na=1
+' Decode one source in isolation. Each file contains exactly one uncompressed frame.
+Private Function decodeLayer(j As Long,first As Long,last As Long,batchStart As Long,full As Boolean,ByRef prep As String) As String
+ Dim src As Long,source As String,filters As String,cmd As String,seekSec As Long
+ src=ed.cuts(j)(3)+batchStart+first-ed.cuts(j)(2)
+ source=mediaPath(ed.cuts(j)(0),prep)
+ cmd="ffmpeg -nostdin -v error -n -threads 2 -protocol_whitelist file"
+ ' Keep one second of preroll. The final cut stays on the 24 fps frame grid.
+ If src>=48 Then
+  seekSec=(src \ rate)-1
+  src=src-seekSec*rate
+  cmd=cmd & " -ss " & seekSec
  End If
- For tr=1 To 5
-  Do
-   j=0 : beg=capacity
-   For k=1 To 48
-    If ed.cuts(k)(1)=tr And Not done(k) Then
-     If ed.cuts(k)(2)<beg Then j=k : beg=ed.cuts(k)(2)
-    End If
-   Next
-   If j=0 Then Exit Do
-   done(j)=True
-   b=ed.cuts(j)(0) : dur=ed.cuts(j)(4)
-   l=high(beg,fromF) : r=low(beg+dur,fromF+n)
-   v=(tr<4 And ed.media(b)(3)=1)
-   a=(useAudio And ed.media(b)(4)=1 And ed.cuts(j)(5)>0)
-   If r>l And (v Or a) Then
-    ofst=l-beg : delay=l-fromF : src=ed.cuts(j)(3)+ofst
-    source=mediaPath(b,prep)
-    inputs=inputs & " -threads 2 -protocol_whitelist file -i " & quoteArg(source)
-    lab="[" & indexIn
-    indexIn=indexIn+1
-    If v Then
-     alphaFile j,ofst,r-l
-     inputs=inputs & " -f rawvideo -pixel_format gray -video_size 1x1 -framerate 24 -i alpha" & j
-     graph=graph & lab & ":v:0]setpts=PTS-STARTPTS,fps=24:round=near,tpad=stop_mode=clone:stop=2,trim=start_frame=" & src & ":end_frame=" & (src+r-l) & ",setpts=PTS-STARTPTS,scale=" & sz & ":force_original_aspect_ratio=decrease:force_divisible_by=2,pad=" & sz & ":(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[p" & j & "];"
-     graph=graph & "[" & indexIn & ":v]scale=" & sz & ":flags=neighbor,format=gray[m" & j & "];"
-     indexIn=indexIn+1
-     graph=graph & "[p" & j & "][m" & j & "]alphamerge,setpts=PTS+" & delay & "[o" & j & "];"
-     graph=graph & vLast & "[o" & j & "]overlay=eof_action=pass:repeatlast=0:enable='between(n," & delay & "," & (r-fromF-1) & ")'[v" & j & "];"
-     vLast="[v" & j & "]"
-    End If
-    If a Then
-     fi=overlap(j,True) : fo=overlap(j,False)
-     ad=lab & ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=" & ed.cuts(j)(3)*2000& & ":end_sample=" & (ed.cuts(j)(3)+dur)*2000& & ",asetpts=PTS-STARTPTS,volume=" & ed.cuts(j)(5) & "/100"
-     If fi>0 Then ad=ad & ",afade=t=in:ss=0:ns=" & fi*2000&
-     If fo>0 Then ad=ad & ",afade=t=out:ss=" & (dur-fo)*2000& & ":ns=" & fo*2000&
-     graph=graph & ad & ",atrim=start_sample=" & ofst*2000& & ":end_sample=" & (ofst+r-l)*2000& & ",asetpts=PTS-STARTPTS,adelay=" & delay*2000& & "S:all=1[a" & j & "];"
-     aList=aList & "[a" & j & "]" : na=na+1
-    End If
-   End If
-  Loop
- Next
- If useAudio Then graph=graph & aList & "amix=inputs=" & na & ":duration=first:normalize=0[aout];"
- If mode="export" Then
-  graph=graph & vLast & "format=yuv420p[out]"
-  outOpt=" -map '[out]' -map '[aout]' -c:v libx264 -threads 4 -preset veryfast -crf 17 -c:a aac -b:a 192k -movflags +faststart -f mp4 " & quoteArg(dest)
- Else
-  graph=graph & vLast & "scale=96:54:flags=area,format=rgb24[out]"
-  outOpt=" -map '[out]' -threads 1 -f rawvideo frame.rgb"
-  If mode="play" Then outOpt=outOpt & " -map '[aout]' -c:a pcm_s16le sound.wav"
- End If
- writeText "graph",graph
- cmd="ffmpeg -nostdin -v error -n -filter_complex_threads 2" & inputs & " -filter_complex_script graph" & outOpt
- executeJob prep & cmd
+ ' Preserve fractional timestamps after a seek, e.g. for 29.97 fps footage.
+ filters="fps=24:start_time=0:round=near,tpad=stop_mode=clone:stop=2,trim=start_frame=" & src & ":end_frame=" & (src+last-first+1) & ",setpts=PTS-STARTPTS"
+ filters=filters & ",scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+ If Not full Then filters=filters & ",scale=96:54:flags=area,format=yuv444p"
+ decodeLayer=cmd & " -i " & quoteArg(source) & " -map 0:v:0 -an -vf " & quoteArg(filters) & " -c:v rawvideo -threads 1 -f image2 -start_number " & first & " layer" & j & "_%04d.raw" & Chr(10)
+End Function
+
+Private Sub renderProgress(frame As Long,total As Long)
+ notice "RENDER","Basic compositor    /    frame " & (frame+1) & " of " & total & "    /    Keep Calc open."
+ ThisComponent.unlockControllers()
+ Wait 1
+ ThisComponent.lockControllers()
 End Sub
 
-Private Sub paintPixels(st As Object)
- Dim data() As Byte,pixels(53) As Variant,rowData() As Variant,y As Long,x As Long,p As Long,c As Integer
- If st.readBytes(data(),15552)<>15552 Then refuse("Incomplete RGB frame.")
+' Process each frame in strips. A full 720p array of boxed Basic values
+' would occupy far more memory than the 1,382,400 bytes in the raw file.
+Private Sub mixFrame(files As Object,paths() As String,weights() As Double,layers As Long,outPath As String,full As Boolean)
+ Dim streams(49) As Object,st As Object,i As Long,j As Long,strips As Long,size As Long
+ Dim canvas As Variant,layer As Variant
+ strips=1 : size=15552
+ If full Then strips=24 : size=57600
+ For j=1 To layers
+  streams(j)=files.openFileRead(ConvertToURL(paths(j)))
+ Next
+ st=files.openFileWrite(ConvertToURL(outPath))
+ For i=1 To strips
+  canvas=readSamples(streams(1),size)
+  For j=2 To layers
+   layer=readSamples(streams(j),size)
+   canvas=blendSamples(canvas,layer,weights(j))
+  Next
+  st.writeBytes(canvas)
+ Next
+ st.closeOutput()
+ For j=1 To layers
+  streams(j).closeInput()
+ Next
+End Sub
+
+' A batch holds at most four seconds of decoded video. Walk down from V3
+' until an opaque layer hides everything beneath it, then blend upwards.
+Private Sub composeBatch(files As Object,batchStart As Long,n As Long,fromF As Long,full As Boolean,order() As Long,count As Long,curves() As Variant)
+ Dim i As Long,j As Long,k As Long,t As Long,first(48) As Long,last(48) As Long,beginAt As Long
+ Dim alpha(48,95) As Double,w As Double,prep As String,cmd As String
+ Dim outPath As String,paths(49) As String,weights(49) As Double,layers As Long
+ For j=1 To 48
+  first(j)=n
+ Next
+ For k=0 To n-1
+  t=batchStart+k
+  For i=count To 1 Step -1
+   j=order(i) : beginAt=ed.cuts(j)(2)
+   If t>=beginAt And t<beginAt+ed.cuts(j)(4) Then
+    w=curves(j)(t-high(fromF,beginAt))
+    If w>0 Then
+     alpha(j,k)=w
+     first(j)=low(k,first(j)) : last(j)=k
+     If w=1 Then Exit For
+    End If
+   End If
+  Next
+ Next
+ For j=1 To 48
+  If first(j)<n Then cmd=cmd & decodeLayer(j,first(j),last(j),batchStart,full,prep)
+ Next
+ If cmd<>"" Then executeJob prep & cmd
+ For k=0 To n-1
+  outPath=framePath("out",k) : layers=0
+  For i=1 To count
+   j=order(i) : w=alpha(j,k)
+   If w>0 Then
+    If layers=0 And w<1 Then
+     blackPlate files,full
+     layers=1 : paths(1)=ed.scratch & "/black"
+    End If
+    layers=layers+1 : weights(layers)=w
+    paths(layers)=framePath("layer" & j & "_",k)
+    If Not FileExists(paths(layers)) Then refuse("Missing decoded frame on clip " & j & " at frame " & (batchStart+k))
+   End If
+  Next
+  If layers=0 Then
+   blackPlate files,full
+   FileCopy ed.scratch & "/black",outPath
+  ElseIf layers=1 Then
+   ' An opaque frame needs only a rename, even at 1280 x 720.
+   Name paths(1) As outPath
+  Else
+   If full Then renderProgress batchStart+k,ed.span
+   mixFrame files,paths(),weights(),layers,outPath,full
+  End If
+ Next
+End Sub
+
+' Audio still uses the sample-accurate FFmpeg mix, independently of the picture.
+Private Sub renderAudio(fromF As Long,n As Long)
+ Dim graph As String,prep As String,inputs As String,aList As String,na As Long,j As Long,b As Long
+ Dim beg As Long,dur As Long,l As Long,r As Long,ofst As Long,fi As Long,fo As Long,source As String,ad As String
+ graph="anullsrc=r=48000:cl=stereo,atrim=end_sample=" & n*2000& & "[bed];"
+ aList="[bed]"
+ For j=1 To 48
+  b=ed.cuts(j)(0)
+  If b>0 Then
+   beg=ed.cuts(j)(2) : dur=ed.cuts(j)(4)
+   l=high(beg,fromF) : r=low(beg+dur,fromF+n)
+   If r>l And ed.media(b)(4)=1 And ed.cuts(j)(5)>0 Then
+    ofst=l-beg
+    source=mediaPath(b,prep)
+    inputs=inputs & " -threads 2 -protocol_whitelist file -i " & quoteArg(source)
+    fi=overlap(j,True) : fo=overlap(j,False)
+    ad="[" & na & ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=" & ed.cuts(j)(3)*2000& & ":end_sample=" & (ed.cuts(j)(3)+dur)*2000& & ",asetpts=PTS-STARTPTS,volume=" & ed.cuts(j)(5) & "/100"
+    If fi>0 Then ad=ad & ",afade=t=in:ss=0:ns=" & fi*2000&
+    If fo>0 Then ad=ad & ",afade=t=out:ss=" & (dur-fo)*2000& & ":ns=" & fo*2000&
+    graph=graph & ad & ",atrim=start_sample=" & ofst*2000& & ":end_sample=" & (ofst+r-l)*2000& & ",asetpts=PTS-STARTPTS,adelay=" & (l-fromF)*2000& & "S:all=1[a" & j & "];"
+    aList=aList & "[a" & j & "]" : na=na+1
+   End If
+  End If
+ Next
+ writeText "audio",graph & aList & "amix=inputs=" & (na+1) & ":duration=first:normalize=0[aout]"
+ executeJob prep & "ffmpeg -nostdin -v error -n -filter_complex_threads 2" & inputs & " -filter_complex_script audio -map '[aout]' -c:a pcm_s16le sound.wav"
+End Sub
+
+Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
+ Dim files As Object,order(48) As Long,curves(48) As Variant,count As Long,batchStart As Long,length As Long
+ Dim chunks As String,chunk As String,full As Boolean,cmd As String
+ workspace
+ ThisComponent.calculateAll()
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ full=(mode="export")
+ count=videoStack(fromF,n,order(),curves())
+ If mode<>"still" Then renderAudio fromF,n
+ For batchStart=fromF To fromF+n-1 Step 96
+  length=low(96,fromF+n-batchStart)
+  If full Then renderProgress batchStart,n
+  composeBatch files,batchStart,length,fromF,full,order(),count,curves()
+  If full Then
+   chunk="part" & batchStart & ".mp4"
+   chunks=chunks & "file " & chunk & Chr(10)
+   cmd="ffmpeg -nostdin -v error -n -f image2 -c:v rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 24 -start_number 0 -i out%04d.raw -c:v libx264 -threads 4 -preset veryfast -crf 17 " & chunk
+   executeJob cmd & Chr(10) & "rm -f layer*.raw out*.raw"
+  End If
+ Next
+ If full Then
+  writeText "parts",chunks
+  executeJob "ffmpeg -nostdin -v error -n -f concat -safe 1 -i parts -i sound.wav -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart -f mp4 " & quoteArg(dest)
+ End If
+End Sub
+
+Private Function channel(v As Double) As Double
+ If v<0 Then
+  channel=0
+ ElseIf v>255 Then
+  channel=255
+ Else
+  channel=CInt(v)
+ End If
+End Function
+
+' Unpack the three 96 x 54 planes into the monitor's numeric R/G/B cells.
+Private Sub paintPixels(files As Object,k As Long)
+ Dim data As Variant,pixels(53) As Variant,rowData() As Variant,y As Long,x As Long,p As Long
+ Dim lum As Double,u As Double,v As Double,st As Object
+ st=files.openFileRead(ConvertToURL(framePath("out",k)))
+ data=readSamples(st,15552)
+ st.closeInput()
  For y=0 To 53
   ReDim rowData(287)
-  For x=0 To 287
-   c=data(p)
-   rowData(x)=CDbl(c And 255)
+  For x=0 To 287 Step 3
+   lum=1.164384*((data(p) And 255)-16)
+   u=(data(p+5184) And 255)-128
+   v=(data(p+10368) And 255)-128
+   rowData(x)=channel(lum+1.596027*v)
+   rowData(x+1)=channel(lum-0.391762*u-0.812968*v)
+   rowData(x+2)=channel(lum+2.017232*u)
    p=p+1
   Next
   pixels(y)=rowData()
@@ -720,7 +886,7 @@ Private Sub paintPixels(st As Object)
 End Sub
 
 Private Sub monitor(play As Boolean)
- Dim st As Object,files As Object,n As Long,k As Long,started As Double,elapsed As Double,goal As Long,original As Long
+ Dim files As Object,n As Long,k As Long,started As Double,elapsed As Double,goal As Long,original As Long
  n=1 : original=ed.pos
  If play Then
   If ed.pos>=ed.span Then refuse("Move the playhead inside the sequence.")
@@ -730,13 +896,12 @@ Private Sub monitor(play As Boolean)
   renderCut ed.pos,1,"still",""
  End If
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
- st=files.openFileRead(ConvertToURL(ed.scratch & "/frame.rgb"))
  If play Then
   Shell("/bin/sh",0,"-c " & Chr(34) & "ffplay -loglevel quiet -nodisp -autoexit -i " & quoteArg(ed.scratch & "/sound.wav") & Chr(34),False)
  End If
  started=CDbl(GetSystemTicks())
  Do
-  paintPixels st
+  paintPixels files,k
   ed.pos=original+k
   cellAt(ed.ui,117,2).String=stamp(ed.pos)
   cellAt(ed.ui,5,61).Value=ed.pos
@@ -750,10 +915,8 @@ Private Sub monitor(play As Boolean)
   Loop While elapsed*rate<low(n-1,k+3)
   ThisComponent.lockControllers()
   goal=low(n-1,high(k+1,Int(elapsed*rate)))
-  If goal>k+1 Then st.skipBytes((goal-k-1)*15552)
   k=goal
  Loop
- st.closeInput()
  If play Then
   cellAt(ed.db,2,0).Value=ed.pos
   drawMain

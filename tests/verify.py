@@ -111,6 +111,9 @@ def structure(workbook):
         assert archive.testzip() is None
         module = ET.fromstring(archive.read("Basic/Standard/Studio.xml")).text
         assert module == (ROOT / "src" / "Studio.bas").read_text(encoding="utf-8")
+        # The video stack and crossfades must stay in Basic.
+        for video_filter in ("alphamerge", "overlay=", "blend=", "xfade="):
+            assert video_filter not in module, video_filter
         xml = archive.read("content.xml")
         assert xml.count(b"Standard.Studio.ClickCell?") == 2
         assert b"Standard.Studio.Attach?" in xml
@@ -362,7 +365,83 @@ def pixels(s):
     )
 
 
+def check_compositor(d):
+    """Exercise the Basic pixel operation without a decoder or an encoder."""
+    bottom = bytes([0, 8, 128, 181, 249, 255])
+    top = bytes([255, 68, 0, 255, 81, 2])
+    for weight in (0.0, 0.25, 0.72, 1.0):
+        got = macro(
+            d, "blendSamples", uno.ByteSequence(bottom), uno.ByteSequence(top), weight
+        )
+        expected = [a * (1 - weight) + b * weight for a, b in zip(bottom, top)]
+        actual = bytes(int(x) & 255 for x in got)
+        assert len(actual) == len(bottom)
+        assert max(abs(x - y) for x, y in zip(actual, expected)) <= 0.51
+    print("Standalone Basic sample blending passed", flush=True)
+
+
+def check_timing(press, load, place, seek, export, s, curves):
+    """Check fractional fps, a batch boundary, three layers and silent audio."""
+    raw = b"".join(
+        bytes([30 + (j * 19) % 180]) * 2304 + bytes([128]) * 1152 for j in range(310)
+    )
+    command(
+        "-f",
+        "rawvideo",
+        "-video_size",
+        "64x36",
+        "-pixel_format",
+        "yuv420p",
+        "-framerate",
+        "30000/1001",
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "0",
+        "cadence.mp4",
+        input=raw,
+    )
+    ref = command(
+        "-i", "cadence.mp4", "-vf", "fps=24:round=near", "-f", "rawvideo", "-"
+    )[::3456]
+    press(306, 60)
+    load("cadence.mp4")
+    place(1, 0, 17, 197, 0)
+    place(2, 96, 5, 1, 0, 50, 50, 50)
+    place(3, 96, 9, 1, 0, 25, 25, 25)
+    curves.getCellByPosition(12 + 4, 3).Formula = "=100/4"
+    expected = list(ref[17:214])
+    expected[4] = round(16 * 0.75 + expected[4] * 0.25)
+    expected[96] = round((ref[113] + ref[5]) * 0.375 + ref[9] * 0.25)
+    for t in (4, 95, 96, 97, 129, 191, 192, 196):
+        seek(t)
+        wanted = (expected[t] - 16) * 255 / 219
+        assert max(abs(x - wanted) for x in pixels(s)) < 3, (t, pixels(s)[:3], wanted)
+    out = export("cadence-out.mp4")
+    probe(out, 197)
+    got = command(
+        "-i",
+        out,
+        "-vf",
+        "scale=64:36:flags=area",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "rawvideo",
+        "-",
+    )[::3456]
+    assert len(got) == len(expected)
+    errors = [
+        (i, a, b) for i, (a, b) in enumerate(zip(got, expected)) if abs(a - b) > 2
+    ]
+    assert not errors, errors[:10]
+    print("29.97 fps, batch seams, three layers and fade from black passed")
+
+
 def run(d, doc):
+    check_compositor(d)
     s, f, a, _, b = [d.Sheets[i] for i in range(5)]
 
     def press(x, y, sh=s, fail=False):
@@ -423,6 +502,8 @@ def run(d, doc):
     )
     assert abs(curve(2, 24)[10] - 1000 / 23) < 0.01
     original = pixels(s)
+    press(214, 58)
+    assert pixels(s) == original, "Saved demo preview differs from Basic output"
     out = export("demo.mp4")
     probe(out, 240)
     rgb = command(
@@ -569,6 +650,7 @@ def run(d, doc):
         print("REOPEN AND UNDO PASSED")
     finally:
         saved.close(True)
+    check_timing(press, load, place, seek, export, s, a)
     print("ALL TESTS PASSED", flush=True)
 
 

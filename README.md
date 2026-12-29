@@ -2,7 +2,9 @@
 
 Edit video in a LibreOffice Calc spreadsheet on Linux. Each track occupies a row. Each frame gets a column. Even the preview monitor is made of cells.
 
-[Download Kinetic-Cut.ods](https://github.com/yourzero/kinetic-cut/releases/latest/download/Kinetic-Cut.ods) · [Inspect the Basic source](src/Studio.bas) · [View releases](https://github.com/yourzero/kinetic-cut/releases)
+[Basic compositor workbook](Kinetic-Cut.ods) · [Latest stable download](https://github.com/yourzero/kinetic-cut/releases/latest/download/Kinetic-Cut.ods) · [Inspect the Basic source](src/Studio.bas) · [View releases](https://github.com/yourzero/kinetic-cut/releases)
+
+**Experimental Basic compositor.** Calc now blends the video layers for preview and 720p export. The ten-second demo took about four minutes to export on our test machine. Straight cuts render much faster than dissolves.
 
 ![Kinetic Cut in Calc with the media bin on the left, RGB cell preview in the center, inspector on the right and five timeline tracks below](docs/studio.png)
 
@@ -50,9 +52,13 @@ Double-click commands and timeline cells. Type values into the amber fields. The
 
 The [LibreOffice Basic module](src/Studio.bas) records edits as clip positions, source offsets and durations. Splitting a clip creates another reference to the same source. The source file stays untouched.
 
-Calc formulas on **Curves** interpolate the three opacity values for each clip. Basic reads the results and passes a per-frame mask to FFmpeg for both preview and export. Timeline edits regenerate these formulas.
+Calc formulas on **Curves** interpolate the three opacity values for each clip. For each frame, Basic checks the video tracks from V3 down, stops at the first opaque clip and blends the visible layers from the bottom up. For example, at 25% opacity each output sample combines 75% of the underlying picture with 25% of the foreground. An opaque clip passes through without a pixel loop.
 
-For the monitor, FFmpeg returns a 96 × 54 RGB frame. Basic writes 15,552 numeric values into the sheet. Three conditional-formatting color scales turn adjacent red, green and blue cells into the image.
+**Try it at frame 120.** In a fresh copy of the demo, go to frame 120 and change **Curves.Y5** to `=25`. Return to **Studio** and double-click **VIEW**. Blue Hour now contributes a quarter of that frame. Try `=100` to cover Ember Lake completely. Export reads the same cells. Timeline edits regenerate these formulas.
+
+Basic mixes brightness and color samples in YUV. For the monitor, Basic converts the 96 × 54 picture to RGB and writes 15,552 numeric values into the sheet. Three conditional-formatting color scales turn adjacent red, green and blue cells into the image.
+
+FFmpeg decodes each source separately, normalizes the frame rate, scales and pads the picture, mixes audio, encodes H.264 and AAC, and packages the MP4. Basic hands the encoder finished frames in batches of up to 96. Keep space available in your temporary directory for the current batch, the audio mix and the encoded video.
 
 ## Limits
 
@@ -73,7 +79,7 @@ python3 tests/verify.py         # Checked-in workbook
 python3 tests/verify.py --dist  # Rebuilt workbook
 ```
 
-The tests generate video and audio, exercise the drop listener and editor controls, and reopen a saved project. They compare all 88 frames of a test export to the expected colors and measure the audio mix across a crossfade. The workbook itself needs no Python.
+Allow several minutes for the integration tests. They call the Basic blend function directly, generate video and audio, exercise the drop listener and editor controls, and reopen a saved project. They check every pixel of an 88-frame export, measure audio across a crossfade, and check 197 frames from a 29.97 fps source across two batch boundaries. The workbook itself needs no Python.
 
 ### Native drop check
 
