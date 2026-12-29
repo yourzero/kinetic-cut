@@ -1,0 +1,3 @@
+*.bas text eol=lf
+*.ods binary
+*.png binary

@@ -1,0 +1,11 @@
+# Only ship the pristine demo workbook.
+*.ods
+!Kinetic-Cut.ods
+.~lock.*#
+dist/
+__pycache__/
+.ruff_cache/
+*.mp4
+*.mkv
+*.wav
+*.m4a
