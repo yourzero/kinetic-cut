@@ -19,6 +19,8 @@ You'll need desktop **LibreOffice Calc** on Linux and **FFmpeg** with the `libx2
 
 If double-clicking **PLAY** edits its label, press **Esc** and check whether Calc blocked document macros. Reopen the file after changing its trust settings. Keep zoom at 100% for even RGB spacing.
 
+**Upgrading from 1.0.0 on KDE Wayland?** Use the latest workbook for drag and drop. Earlier copies carry their own macros and can crash when you drop files. To keep editing an older project, use **SOURCE PATH** and **IMPORT**.
+
 ## Make your own cut
 
 Double-click commands and timeline cells. Type values into the amber fields. The **Guide** sheet has a quick reference.
@@ -72,3 +74,11 @@ python3 tests/verify.py --dist  # Rebuilt workbook
 ```
 
 The tests generate video and audio, exercise the drop listener and editor controls, and reopen a saved project. They compare all 88 frames of a test export to the expected colors and measure the audio mix across a crossfade. The workbook itself needs no Python.
+
+### Native drop check
+
+The in-process test checks transfer order. Only a real desktop drop exercises the lifetime of Qt’s file list. After changing module-level declarations or drag handlers, check Calc on KDE Wayland and X11.
+
+1. Open a fresh copy. Drag an MP4 from Dolphin onto the preview. The status should direct you to **MEDIA BIN** and the bin should stay unchanged.
+2. Drop two MP4s together on **MEDIA BIN**. Expect two new entries. Repeat the drop and expect two already linked files.
+3. Double-click **UNDO** once. Both entries should disappear. Save, reopen and drop a single MP4. Check that **+ PLACE** can add it to an empty lane.

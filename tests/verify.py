@@ -86,8 +86,8 @@ def isolated_calc():
                     "_blank",
                     0,
                     (
-                    # The headless process still needs a Calc window for drop hit testing.
-                    pv("Hidden", False),
+                        # The headless process still needs a Calc window for hit testing.
+                        pv("Hidden", False),
                         pv("MacroExecutionMode", uno.Any("short", 4)),
                         pv("UpdateDocMode", uno.Any("short", 0)),
                         pv("AsTemplate", True),
@@ -139,24 +139,29 @@ def check_drop(d):
             self.flavor.MimeType = "text/uri-list"
             self.flavor.DataType = uno.getTypeByName("[]byte")
             self.accepted = False
-            self.completed = False
+            self.completed = None
+            self.calls = []
 
         def getTransferDataFlavors(self):
+            self.calls.append("flavors")
             return (self.flavor,)
 
         def isDataFlavorSupported(self, flavor):
             return flavor.MimeType == "text/uri-list"
 
         def getTransferData(self, flavor):
+            self.calls.append("read")
             return self.files
 
         def acceptDrag(self, op):
             self.accepted = op == 1
 
         def acceptDrop(self, op):
+            self.calls.append("accept")
             self.accepted = op == 1
 
         def dropComplete(self, ok):
+            self.calls.append("finish")
             self.completed = ok
 
         def rejectDrop(self):
@@ -170,22 +175,33 @@ def check_drop(d):
         "com.sun.star.datatransfer.dnd.DropTargetDragEnterEvent"
     )
     enter.Context = case
-    enter.SupportedDataFlavors = case.getTransferDataFlavors()
+    enter.SupportedDataFlavors = (case.flavor,)
     drop = uno.createUnoStruct("com.sun.star.datatransfer.dnd.DropTargetDropEvent")
     drop.Context = case
     drop.Transferable = case
     for ev in (enter, drop):
         ev.DropAction = ev.SourceActions = 1
         ev.LocationX = ev.LocationY = 125
+    s = d.Sheets[0]
+    # A miss must leave the native Qt transfer untouched.
+    drop.LocationX = 900
+    macro(d, "BinFiles_dragEnter", enter)
+    macro(d, "BinFiles_dragOver", enter)
+    macro(d, "BinFiles_drop", drop)
+    assert case.completed is False and case.calls == ["accept", "finish"], case.calls
+    assert "Drop files on MEDIA BIN" in s.getCellByPosition(4, 72).String
+    assert d.Sheets[4].getCellRangeByName("A55:A56").DataArray == (("",), ("",))
+    case.calls.clear()
+    drop.LocationX = 125
     macro(d, "BinFiles_dragEnter", enter)
     macro(d, "BinFiles_drop", drop)
-    s = d.Sheets[0]
     msg = s.getCellByPosition(4, 72).String
     assert case.accepted and case.completed, msg
+    assert case.calls == ["accept", "flavors", "read", "finish"], case.calls
     assert "2 added, 1 already linked, 1 skipped" in msg, msg
     assert macro(d, "ClickCell", s.getCellByPosition(0, 58))
     assert d.Sheets[4].getCellRangeByName("A55:A56").DataArray == (("",), ("",))
-    print("Batch import and undo passed")
+    print("Drop rejection, transfer order, batch import and undo passed")
 
 
 def command(*args, **kwargs):

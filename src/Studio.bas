@@ -2,12 +2,32 @@ Option Explicit
 
 ' Kinetic Cut. Studio coordinates are zero-based, clip and source IDs start at 1.
 ' State 1..48 = clips, 51..82 = media. State row 0 holds the current selection.
-Private ui As Object, db As Object, fm As Object, cv As Object
-Private cuts As Variant, media As Variant
-Private sel As Long, binId As Long, pos As Long, span As Long, page As Long
-Private doing As Boolean, pending As Boolean, failure As String, scratch As String
+' Calc can process Wayland's drag-leave event during Basic module initialization,
+' before the first line of BinFiles_drop. One record keeps startup short enough
+' to suspend rescheduling while Qt still owns the file list. Add fields here.
+Private Type EditorState
+ ui As Object
+ db As Object
+ fm As Object
+ cv As Object
+ cuts As Variant
+ media As Variant
+ sel As Long
+ binId As Long
+ pos As Long
+ span As Long
+ page As Long
+ doing As Boolean
+ pending As Boolean
+ failure As String
+ scratch As String
+ queuedFiles As String
+End Type
+Private ed As EditorState
+
+' Only listener state must survive between separate Basic calls.
 Global dropWindow As Object, dropTarget As Object, dropListener As Object
-Global dropReady As Boolean, fileDrag As Boolean, queuedFiles As String
+Global dropReady As Boolean, fileDrag As Boolean
 Private Const capacity = 7200
 Private Const rate = 24
 
@@ -38,69 +58,69 @@ Private Function stamp(f As Long) As String
 End Function
 
 Private Sub refuse(why As String)
- failure=why
+ ed.failure=why
  Error 1001
 End Sub
 
 Private Sub notice(tag As String,msg As String)
- cellAt(ui,0,72).String=tag
- cellAt(ui,4,72).String=Left(msg,132)
+ cellAt(ed.ui,0,72).String=tag
+ cellAt(ed.ui,4,72).String=Left(msg,132)
  If tag="CHECK" Then
-  cellAt(ui,0,72).CharColor=RGB(255,153,139)
+  cellAt(ed.ui,0,72).CharColor=RGB(255,153,139)
  Else
-  cellAt(ui,0,72).CharColor=RGB(101,228,198)
+  cellAt(ed.ui,0,72).CharColor=RGB(101,228,198)
  End If
 End Sub
 
 Private Sub readProject()
  Dim j As Long
- cuts=band(db,0,0,11,49).getDataArray()
- media=band(db,0,50,6,33).getDataArray()
- sel=cuts(0)(0) : binId=cuts(0)(1) : pos=cuts(0)(2)
- page=cuts(0)(3)
- span=0
+ ed.cuts=band(ed.db,0,0,11,49).getDataArray()
+ ed.media=band(ed.db,0,50,6,33).getDataArray()
+ ed.sel=ed.cuts(0)(0) : ed.binId=ed.cuts(0)(1) : ed.pos=ed.cuts(0)(2)
+ ed.page=ed.cuts(0)(3)
+ ed.span=0
  For j=1 To 48
-  If cuts(j)(0)<>"" Then span=high(span,cuts(j)(2)+cuts(j)(4))
+  If ed.cuts(j)(0)<>"" Then ed.span=high(ed.span,ed.cuts(j)(2)+ed.cuts(j)(4))
  Next
 End Sub
 
 Private Sub remember()
  Dim n As Long,hs As Object
  hs=ThisComponent.Sheets.getByName("History")
- n=cellAt(db,4,0).Value
- band(hs,0,(n Mod 24)*83,11,83).setDataArray(band(db,0,0,11,83).getDataArray())
- cellAt(db,4,0).Value=n+1
- cellAt(db,6,0).Value=high(0,n+1-24)
- If cuts(0)(6)>cellAt(db,6,0).Value Then cellAt(db,6,0).Value=cuts(0)(6)
- pending=True
+ n=cellAt(ed.db,4,0).Value
+ band(hs,0,(n Mod 24)*83,11,83).setDataArray(band(ed.db,0,0,11,83).getDataArray())
+ cellAt(ed.db,4,0).Value=n+1
+ cellAt(ed.db,6,0).Value=high(0,n+1-24)
+ If ed.cuts(0)(6)>cellAt(ed.db,6,0).Value Then cellAt(ed.db,6,0).Value=ed.cuts(0)(6)
+ ed.pending=True
 End Sub
 
 Private Sub restore()
  Dim n As Long,first As Long,hs As Object,lastWidth As Long
- lastWidth=cellAt(db,5,0).Value
+ lastWidth=cellAt(ed.db,5,0).Value
  hs=ThisComponent.Sheets.getByName("History")
- n=cellAt(db,4,0).Value
- first=cellAt(db,6,0).Value
+ n=cellAt(ed.db,4,0).Value
+ first=cellAt(ed.db,6,0).Value
  If n<=first Then refuse("No earlier editor action.")
- band(db,0,0,11,83).setDataArray(band(hs,0,((n-1) Mod 24)*83,11,83).getDataArray())
- cellAt(db,6,0).Value=first
- cellAt(db,5,0).Value=high(lastWidth,cellAt(db,5,0).Value)
- pending=False
+ band(ed.db,0,0,11,83).setDataArray(band(hs,0,((n-1) Mod 24)*83,11,83).getDataArray())
+ cellAt(ed.db,6,0).Value=first
+ cellAt(ed.db,5,0).Value=high(lastWidth,cellAt(ed.db,5,0).Value)
+ ed.pending=False
  readProject
 End Sub
 
 Private Sub chooseClip(j As Long)
- sel=j : cellAt(db,0,0).Value=j
+ ed.sel=j : cellAt(ed.db,0,0).Value=j
  If j>0 Then
-  binId=cuts(j)(0)
-  cellAt(db,1,0).Value=binId
-  page=(binId-1) \ 8 : cellAt(db,3,0).Value=page
+  ed.binId=ed.cuts(j)(0)
+  cellAt(ed.db,1,0).Value=ed.binId
+  ed.page=(ed.binId-1) \ 8 : cellAt(ed.db,3,0).Value=ed.page
  End If
 End Sub
 
 Private Function dataEntry(x As Long,y As Long,lo As Long,hi As Long,title As String) As Long
  Dim el As Object,v As Double
- el=cellAt(ui,x,y)
+ el=cellAt(ed.ui,x,y)
  v=el.Value
  If el.Type=0 Or el.Type=2 Or el.Error<>0 Or v<lo Or v>hi Or v<>Int(v) Then refuse(title & " needs a whole number from " & lo & " to " & hi & ".")
  dataEntry=CLng(v)
@@ -111,7 +131,7 @@ Private Function laneAt(r As Long) As Long
 End Function
 
 Private Function shade(j As Long) As Long
- If cuts(j)(1)>3 Then
+ If ed.cuts(j)(1)>3 Then
   shade=Choose(1+((j-1) Mod 3),RGB(67,202,174),RGB(69,173,160),RGB(73,191,138))
  Else
   shade=Choose(1+((j-1) Mod 5),RGB(124,162,255),RGB(185,140,252),RGB(251,159,114),RGB(97,197,224),RGB(218,126,165))
@@ -122,9 +142,9 @@ Private Function atFrame(track As Long,f As Long) As Long
  Dim j As Long,best As Long
  best=-1
  For j=1 To 48
-  If cuts(j)(1)=track Then
-   If cuts(j)(2)<=f And cuts(j)(2)+cuts(j)(4)>f And cuts(j)(2)>best Then
-    atFrame=j : best=cuts(j)(2)
+  If ed.cuts(j)(1)=track Then
+   If ed.cuts(j)(2)<=f And ed.cuts(j)(2)+ed.cuts(j)(4)>f And ed.cuts(j)(2)>best Then
+    atFrame=j : best=ed.cuts(j)(2)
    End If
   End If
  Next
@@ -134,9 +154,9 @@ Private Function overlap(j As Long,incoming As Boolean) As Long
  Dim k As Long,off As Long
  off=0
  For k=1 To 48
-  If cuts(k)(1)=cuts(j)(1) And k<>j Then
-   If incoming And cuts(k)(2)<cuts(j)(2) Then off=high(off,cuts(k)(2)+cuts(k)(4)-cuts(j)(2))
-   If Not incoming And cuts(k)(2)>cuts(j)(2) Then off=high(off,cuts(j)(2)+cuts(j)(4)-cuts(k)(2))
+  If ed.cuts(k)(1)=ed.cuts(j)(1) And k<>j Then
+   If incoming And ed.cuts(k)(2)<ed.cuts(j)(2) Then off=high(off,ed.cuts(k)(2)+ed.cuts(k)(4)-ed.cuts(j)(2))
+   If Not incoming And ed.cuts(k)(2)>ed.cuts(j)(2) Then off=high(off,ed.cuts(j)(2)+ed.cuts(j)(4)-ed.cuts(k)(2))
   End If
  Next
  overlap=off
@@ -145,16 +165,16 @@ End Function
 Private Sub validate()
  Dim j As Long,k As Long,b As Long,l As Long,r As Long
  For j=1 To 48
-  If cuts(j)(0)<>"" Then
-   b=cuts(j)(0)
-   If cuts(j)(1)<4 And media(b)(3)=0 Then refuse("Audio sources need lane 4 or 5.")
-   If cuts(j)(1)>3 And media(b)(4)=0 Then refuse("This source has no audio. Use lane 1, 2 or 3.")
-   If cuts(j)(3)+cuts(j)(4)>media(b)(2) Then refuse("Source ends at " & media(b)(2) & " frames. Shorten length or reduce In.")
-   If cuts(j)(2)<0 Or span>capacity Then refuse("Keep clips within frames 0 to 7199.")
+  If ed.cuts(j)(0)<>"" Then
+   b=ed.cuts(j)(0)
+   If ed.cuts(j)(1)<4 And ed.media(b)(3)=0 Then refuse("Audio sources need lane 4 or 5.")
+   If ed.cuts(j)(1)>3 And ed.media(b)(4)=0 Then refuse("This source has no audio. Use lane 1, 2 or 3.")
+   If ed.cuts(j)(3)+ed.cuts(j)(4)>ed.media(b)(2) Then refuse("Source ends at " & ed.media(b)(2) & " frames. Shorten length or reduce In.")
+   If ed.cuts(j)(2)<0 Or ed.span>capacity Then refuse("Keep clips within frames 0 to 7199.")
    l=overlap(j,True) : r=overlap(j,False)
-   If l+r>cuts(j)(4) Or high(l,r)>=cuts(j)(4) Then refuse("Nested clips or triple overlap. Move to another lane.")
+   If l+r>ed.cuts(j)(4) Or high(l,r)>=ed.cuts(j)(4) Then refuse("Nested clips or triple overlap. Move to another lane.")
    For k=1 To j-1
-    If cuts(k)(1)=cuts(j)(1) And cuts(k)(2)=cuts(j)(2) Then refuse("Two clips start together on this lane.")
+    If ed.cuts(k)(1)=ed.cuts(j)(1) And ed.cuts(k)(2)=ed.cuts(j)(2) Then refuse("Two clips start together on this lane.")
    Next
   End If
  Next
@@ -162,18 +182,18 @@ End Sub
 
 Private Sub showBin()
  Dim j As Long,y As Long,k As Long,t As String
- cellAt(ui,8,2).String=(page+1) & "   /   4"
+ cellAt(ed.ui,8,2).String=(ed.page+1) & "   /   4"
  For j=0 To 7
-  k=page*8+j+1 : y=3+j*5
-  cellAt(ui,0,y).String=two(k)
-  cellAt(ui,2,y).String=Left(media(k)(1),20)
+  k=ed.page*8+j+1 : y=3+j*5
+  cellAt(ed.ui,0,y).String=two(k)
+  cellAt(ed.ui,2,y).String=Left(ed.media(k)(1),20)
   t=""
-  If media(k)(0)<>"" Then t=CStr(media(k)(2)) & " f"
-  cellAt(ui,9,y).String=t
-  If binId=k Then
-   band(ui,0,y,12,5).CellBackColor=RGB(48,70,104)
+  If ed.media(k)(0)<>"" Then t=CStr(ed.media(k)(2)) & " f"
+  cellAt(ed.ui,9,y).String=t
+  If ed.binId=k Then
+   band(ed.ui,0,y,12,5).CellBackColor=RGB(48,70,104)
   Else
-   band(ui,0,y,12,5).CellBackColor=RGB(27+3*(j Mod 2),34+4*(j Mod 2),48+5*(j Mod 2))
+   band(ed.ui,0,y,12,5).CellBackColor=RGB(27+3*(j Mod 2),34+4*(j Mod 2),48+5*(j Mod 2))
   End If
  Next
 End Sub
@@ -181,30 +201,30 @@ End Sub
 Private Sub inspectClip()
  Dim a As Variant,track As Long
  track=1
- If binId>0 Then
-  If media(binId)(3)=0 Then track=4
+ If ed.binId>0 Then
+  If ed.media(ed.binId)(3)=0 Then track=4
  End If
- a=Array(binId,track,pos,0,0,80,100,100,100)
- If sel>0 Then
-  a=cuts(sel)
-  cellAt(ui,308,2).String="CLIP  " & two(sel)
+ a=Array(ed.binId,track,ed.pos,0,0,80,100,100,100)
+ If ed.sel>0 Then
+  a=ed.cuts(ed.sel)
+  cellAt(ed.ui,308,2).String="CLIP  " & two(ed.sel)
  Else
-  cellAt(ui,308,2).String="SOURCE"
-  If binId>0 Then a(4)=low(media(binId)(2),capacity-pos)
+  cellAt(ed.ui,308,2).String="SOURCE"
+  If ed.binId>0 Then a(4)=low(ed.media(ed.binId)(2),capacity-ed.pos)
  End If
- If binId>0 Then
-  cellAt(ui,300,3).String=Left(media(binId)(1),30)
+ If ed.binId>0 Then
+  cellAt(ed.ui,300,3).String=Left(ed.media(ed.binId)(1),30)
  Else
-  cellAt(ui,300,3).String="Choose media"
+  cellAt(ed.ui,300,3).String="Choose media"
  End If
- cellAt(ui,303,9).Value=a(1)
- cellAt(ui,309,9).Value=a(2)
- cellAt(ui,303,15).Value=a(3)
- cellAt(ui,309,15).Value=a(4)
- cellAt(ui,303,21).Value=a(5)
- cellAt(ui,300,37).Value=a(6)
- cellAt(ui,304,37).Value=a(7)
- cellAt(ui,308,37).Value=a(8)
+ cellAt(ed.ui,303,9).Value=a(1)
+ cellAt(ed.ui,309,9).Value=a(2)
+ cellAt(ed.ui,303,15).Value=a(3)
+ cellAt(ed.ui,309,15).Value=a(4)
+ cellAt(ed.ui,303,21).Value=a(5)
+ cellAt(ed.ui,300,37).Value=a(6)
+ cellAt(ed.ui,304,37).Value=a(7)
+ cellAt(ed.ui,308,37).Value=a(8)
  showBin
 End Sub
 
@@ -220,10 +240,10 @@ Private Sub drawStrip(sh As Object,x As Long,y As Long,track As Long,startAt As 
   t.HoriJustify=2 : t.VertJustify=2
  End If
  For j=1 To 48
-  If cuts(j)(1)=track Then
+  If ed.cuts(j)(1)=track Then
    l=l+1 : k=l
    Do While k>1
-    If cuts(sorted(k-1))(2)<cuts(j)(2) Then Exit Do
+    If ed.cuts(sorted(k-1))(2)<ed.cuts(j)(2) Then Exit Do
     sorted(k)=sorted(k-1) : k=k-1
    Loop
    sorted(k)=j
@@ -231,8 +251,8 @@ Private Sub drawStrip(sh As Object,x As Long,y As Long,track As Long,startAt As 
  Next
  For i=1 To l
   j=sorted(i)
-  b=high(startAt,cuts(j)(2))
-  e=low(startAt+n,cuts(j)(2)+cuts(j)(4))
+  b=high(startAt,ed.cuts(j)(2))
+  e=low(startAt+n,ed.cuts(j)(2)+ed.cuts(j)(4))
   If e>b Then
    t=band(sh,x+b-startAt,y,e-b,1)
    t.CellBackColor=shade(j)
@@ -241,71 +261,71 @@ Private Sub drawStrip(sh As Object,x As Long,y As Long,track As Long,startAt As 
     rowValues(k)=CDbl(j)
    Next
    t.setDataArray(Array(rowValues()))
-   z=low(e,cuts(j)(2)+overlap(j,True))
+   z=low(e,ed.cuts(j)(2)+overlap(j,True))
    If z>b Then band(sh,x+b-startAt,y,z-b,1).CellBackColor=RGB(250,201,106)
-   If Not detail And b=cuts(j)(2) Then cellAt(sh,x+b-startAt,y).CellBackColor=RGB(219,234,255)
+   If Not detail And b=ed.cuts(j)(2) Then cellAt(sh,x+b-startAt,y).CellBackColor=RGB(219,234,255)
   End If
  Next
 End Sub
 
 Private Sub drawMain()
  Dim j As Long,k As Long,f As Long,r As Long,text As String
- f=(pos \ 288)*288
- cellAt(ui,67,60).String="FRAMES     " & f & "   –   " & (f+287)
- cellAt(ui,7,60).String=span & " f"
- cellAt(ui,117,2).String=stamp(pos)
- cellAt(ui,5,61).Value=pos
+ f=(ed.pos \ 288)*288
+ cellAt(ed.ui,67,60).String="FRAMES     " & f & "   –   " & (f+287)
+ cellAt(ed.ui,7,60).String=ed.span & " f"
+ cellAt(ed.ui,117,2).String=stamp(ed.pos)
+ cellAt(ed.ui,5,61).Value=ed.pos
  For j=0 To 11
-  cellAt(ui,12+24*j,61).Value=f+j*24
+  cellAt(ed.ui,12+24*j,61).Value=f+j*24
  Next
  For j=0 To 4
   r=62+j*2
-  drawStrip ui,12,r,laneAt(j),f,288,False
-  k=atFrame(laneAt(j),pos)
+  drawStrip ed.ui,12,r,laneAt(j),f,288,False
+  k=atFrame(laneAt(j),ed.pos)
   text=""
-  If k>0 Then text=two(k) & "    " & Left(media(cuts(k)(0))(1),25)
-  cellAt(ui,300,r).String=text
+  If k>0 Then text=two(k) & "    " & Left(ed.media(ed.cuts(k)(0))(1),25)
+  cellAt(ed.ui,300,r).String=text
  Next
- band(ui,12,63,288,1).CellBackColor=RGB(16,20,29)
- band(ui,12,65,288,1).CellBackColor=RGB(16,20,29)
- band(ui,12,67,288,1).CellBackColor=RGB(16,20,29)
- band(ui,12,69,288,1).CellBackColor=RGB(16,20,29)
- band(ui,12+pos-f,62,1,9).CellBackColor=RGB(255,103,111)
+ band(ed.ui,12,63,288,1).CellBackColor=RGB(16,20,29)
+ band(ed.ui,12,65,288,1).CellBackColor=RGB(16,20,29)
+ band(ed.ui,12,67,288,1).CellBackColor=RGB(16,20,29)
+ band(ed.ui,12,69,288,1).CellBackColor=RGB(16,20,29)
+ band(ed.ui,12+ed.pos-f,62,1,9).CellBackColor=RGB(255,103,111)
 End Sub
 
 Private Sub rebuild()
  Dim i As Long,j As Long,k As Long,n As Long,old As Long,wide As Long,area As Object,rr As String
  Dim fx As String,vals() As Variant,prev As Long,head As String,midp As String,tail As String
- n=high(48,span)
- old=high(n,cellAt(db,5,0).Value)
- cellAt(db,5,0).Value=n
+ n=high(48,ed.span)
+ old=high(n,cellAt(ed.db,5,0).Value)
+ cellAt(ed.db,5,0).Value=n
  For i=0 To 4
-  drawStrip fm,1,4+i,laneAt(i),0,old,True
+  drawStrip ed.fm,1,4+i,laneAt(i),0,old,True
  Next
- area=band(fm,1,2,old,2)
+ area=band(ed.fm,1,2,old,2)
  area.clearContents(23) : area.CharColor=RGB(182,205,238)
  area.CellBackColor=RGB(27,34,48) : area.CharHeight=8
  area.HoriJustify=2 : area.VertJustify=2
  ReDim vals(n-1)
  For i=0 To n-1
   vals(i)=CDbl(i)
-  If i Mod 24=0 Then cellAt(fm,1+i,2).String=(i \ 24) & "s"
+  If i Mod 24=0 Then cellAt(ed.fm,1+i,2).String=(i \ 24) & "s"
  Next
- band(fm,1,3,n,1).setDataArray(Array(vals()))
- area=band(cv,0,3,12,48)
+ band(ed.fm,1,3,n,1).setDataArray(Array(vals()))
+ area=band(ed.cv,0,3,12,48)
  area.clearContents(23)
  area.CellBackColor=RGB(27,34,48)
  area.CharColor=RGB(207,221,242)
  area.CharHeight=9
- band(cv,12,2,capacity,49).clearContents(23)
+ band(ed.cv,12,2,capacity,49).clearContents(23)
  wide=1
  For j=1 To 48
-  If cuts(j)(0)<>"" Then
-   i=j+2 : rr=CStr(i+1) : n=cuts(j)(4)
+  If ed.cuts(j)(0)<>"" Then
+   i=j+2 : rr=CStr(i+1) : n=ed.cuts(j)(4)
    wide=high(wide,n)
-   band(cv,0,i,12,1).setDataArray(Array(Array(CDbl(j),cuts(j)(1),cuts(j)(2),cuts(j)(3),cuts(j)(4),cuts(j)(5),cuts(j)(6),cuts(j)(7),cuts(j)(8),cuts(j)(9),cuts(j)(10),CDbl(overlap(j,True)))))
-   cellAt(cv,0,i).CellBackColor=shade(j) : cellAt(cv,0,i).CharColor=RGB(13,23,38)
-   band(cv,6,i,3,1).CharColor=RGB(252,214,141)
+   band(ed.cv,0,i,12,1).setDataArray(Array(Array(CDbl(j),ed.cuts(j)(1),ed.cuts(j)(2),ed.cuts(j)(3),ed.cuts(j)(4),ed.cuts(j)(5),ed.cuts(j)(6),ed.cuts(j)(7),ed.cuts(j)(8),ed.cuts(j)(9),ed.cuts(j)(10),CDbl(overlap(j,True)))))
+   cellAt(ed.cv,0,i).CellBackColor=shade(j) : cellAt(ed.cv,0,i).CharColor=RGB(13,23,38)
+   band(ed.cv,6,i,3,1).CharColor=RGB(252,214,141)
    head="$G" & rr : midp="$H" & rr : tail="$I" & rr
    ' Two linear segments evaluated by Calc. Offset keeps cuts on their original curve.
    fx="=ROUND(MAX(0;MIN(100;(" & head & "+(" & midp & "-" & head & ")*MIN(1;@)+(" & tail & "-" & midp & ")*MAX(0;@-1))*IF($L" & rr & "<2;1;MIN(1;(COLUMN()-13)/MAX(1;$L" & rr & "-1)))));3)"
@@ -314,7 +334,7 @@ Private Sub rebuild()
    For k=0 To n-1
     vals(k)=fx
    Next
-   area=band(cv,12,i,n,1)
+   area=band(ed.cv,12,i,n,1)
    area.setFormulaArray(Array(vals()))
    area.CellBackColor=RGB(36,49,71)
    area.CharColor=RGB(125,232,209)
@@ -326,7 +346,7 @@ Private Sub rebuild()
  For i=0 To wide-1
   vals(i)=CDbl(i)
  Next
- area=band(cv,12,2,wide,1)
+ area=band(ed.cv,12,2,wide,1)
  area.setDataArray(Array(vals()))
  area.CellBackColor=RGB(38,47,64) : area.CharColor=RGB(210,222,245)
  area.CharHeight=9 : area.HoriJustify=2 : area.VertJustify=2
@@ -335,16 +355,16 @@ End Sub
 
 Private Sub marker()
  Dim i As Long
- i=cellAt(db,7,0).Value
- cellAt(fm,1+i,3).CellBackColor=RGB(27,34,48)
- cellAt(fm,1+pos,3).CellBackColor=RGB(200,65,84)
- cellAt(db,7,0).Value=pos
+ i=cellAt(ed.db,7,0).Value
+ cellAt(ed.fm,1+i,3).CellBackColor=RGB(27,34,48)
+ cellAt(ed.fm,1+ed.pos,3).CellBackColor=RGB(200,65,84)
+ cellAt(ed.db,7,0).Value=ed.pos
 End Sub
 
 Private Function freeClip() As Long
  Dim j As Long
  For j=1 To 48
-  If cuts(j)(0)="" Then
+  If ed.cuts(j)(0)="" Then
    freeClip=j : Exit Function
   End If
  Next
@@ -354,10 +374,10 @@ End Function
 Private Sub editCut(cmd As String)
  Dim j As Long,k As Long,offset As Long,dur As Long,gain As Long,src As Long,track As Long,t As Long,fade As Long
  Dim h As Long,m As Long,e As Long,best As Long,splitAt As Long,spanK As Long,bias As Long
- j=sel
+ j=ed.sel
  If j=0 And cmd<>"place" And cmd<>"clear" Then refuse("Double-click a timeline clip first.")
  If cmd="place" Or cmd="apply" Then
-  If binId=0 Then refuse("Import or select media first.")
+  If ed.binId=0 Then refuse("Import or select media first.")
   If cmd="place" Then j=freeClip()
   track=dataEntry(303,9,1,5,"Lane")
   t=dataEntry(309,9,0,capacity-1,"Start")
@@ -369,67 +389,67 @@ Private Sub editCut(cmd As String)
   e=dataEntry(308,37,0,100,"Tail opacity")
   spanK=dur
   If cmd="apply" Then
-   If cuts(j)(4)=dur And cuts(j)(6)=h And cuts(j)(7)=m And cuts(j)(8)=e Then
-    bias=cuts(j)(9) : spanK=cuts(j)(10)
+   If ed.cuts(j)(4)=dur And ed.cuts(j)(6)=h And ed.cuts(j)(7)=m And ed.cuts(j)(8)=e Then
+    bias=ed.cuts(j)(9) : spanK=ed.cuts(j)(10)
    End If
   End If
   remember
-  band(db,0,j,11,1).setDataArray(Array(Array(CDbl(binId),CDbl(track),CDbl(t),CDbl(src),CDbl(dur),CDbl(gain),CDbl(h),CDbl(m),CDbl(e),CDbl(bias),CDbl(spanK))))
-  pos=t
+  band(ed.db,0,j,11,1).setDataArray(Array(Array(CDbl(ed.binId),CDbl(track),CDbl(t),CDbl(src),CDbl(dur),CDbl(gain),CDbl(h),CDbl(m),CDbl(e),CDbl(bias),CDbl(spanK))))
+  ed.pos=t
  ElseIf cmd="clear" Then
   remember
-  band(db,0,1,11,82).clearContents(23)
-  j=0 : pos=0 : cellAt(db,1,0).Value=0 : cellAt(db,3,0).Value=0
+  band(ed.db,0,1,11,82).clearContents(23)
+  j=0 : ed.pos=0 : cellAt(ed.db,1,0).Value=0 : cellAt(ed.db,3,0).Value=0
  Else
-  t=cuts(j)(2) : dur=cuts(j)(4) : src=cuts(j)(3)
-  offset=pos-t
+  t=ed.cuts(j)(2) : dur=ed.cuts(j)(4) : src=ed.cuts(j)(3)
+  offset=ed.pos-t
   Select Case cmd
   Case "split","in","out"
    If offset<0 Or offset>=dur Then refuse("Move the playhead inside the selected clip.")
    If cmd="split" And offset=0 Then refuse("Choose a frame after clip start.")
    remember
    If cmd="out" Then
-    cellAt(db,4,j).Value=offset+1
+    cellAt(ed.db,4,j).Value=offset+1
    Else
     If cmd="split" Then
      k=freeClip()
-     band(db,0,k,11,1).setDataArray(band(db,0,j,11,1).getDataArray())
-     cellAt(db,4,j).Value=offset
+     band(ed.db,0,k,11,1).setDataArray(band(ed.db,0,j,11,1).getDataArray())
+     cellAt(ed.db,4,j).Value=offset
     Else
      k=j
     End If
-    cellAt(db,2,k).Value=pos : cellAt(db,3,k).Value=src+offset
-    cellAt(db,4,k).Value=dur-offset : cellAt(db,9,k).Value=cuts(j)(9)+offset
+    cellAt(ed.db,2,k).Value=ed.pos : cellAt(ed.db,3,k).Value=src+offset
+    cellAt(ed.db,4,k).Value=dur-offset : cellAt(ed.db,9,k).Value=ed.cuts(j)(9)+offset
     j=k
    End If
   Case "rip","lift"
    remember
-   band(db,0,j,11,1).clearContents(23)
+   band(ed.db,0,j,11,1).clearContents(23)
    If cmd="rip" Then
     For k=1 To 48
-     If cuts(k)(1)=cuts(j)(1) And cuts(k)(2)>t Then cellAt(db,2,k).Value=high(t,cuts(k)(2)-dur)
+     If ed.cuts(k)(1)=ed.cuts(j)(1) And ed.cuts(k)(2)>t Then cellAt(ed.db,2,k).Value=high(t,ed.cuts(k)(2)-dur)
     Next
    End If
-   j=0 : pos=t
+   j=0 : ed.pos=t
   Case "fade"
    fade=dataEntry(309,21,2,capacity,"Fade length")
    best=-1
    For k=1 To 48
-    If cuts(k)(1)=cuts(j)(1) And cuts(k)(2)<t And cuts(k)(2)>best Then
-     best=cuts(k)(2) : splitAt=best+cuts(k)(4)
+    If ed.cuts(k)(1)=ed.cuts(j)(1) And ed.cuts(k)(2)<t And ed.cuts(k)(2)>best Then
+     best=ed.cuts(k)(2) : splitAt=best+ed.cuts(k)(4)
     End If
    Next
    If best<0 Then refuse("Select the later of two clips on one lane.")
    If fade>=dur Or fade>=splitAt-best Then refuse("Fade must be shorter than both clips.")
    remember
-   cellAt(db,2,j).Value=splitAt-fade : pos=splitAt-(fade \ 2)
+   cellAt(ed.db,2,j).Value=splitAt-fade : ed.pos=splitAt-(fade \ 2)
   End Select
  End If
- cellAt(db,2,0).Value=pos
+ cellAt(ed.db,2,0).Value=ed.pos
  readProject
  validate
  chooseClip j
- pending=False
+ ed.pending=False
 End Sub
 
 ' File paths are data. Only generated filter options reach the filter graph.
@@ -447,36 +467,36 @@ End Function
 
 Private Sub workspace()
  Dim tmp As Object,tempName As String
- If scratch<>"" Then Exit Sub
+ If ed.scratch<>"" Then Exit Sub
  tmp=CreateUnoService("com.sun.star.io.TempFile")
  tempName=ConvertFromURL(tmp.Uri) & ".cut"
  MkDir tempName
- scratch=tempName
+ ed.scratch=tempName
 End Sub
 
 Private Sub cleanUp()
  On Error Resume Next
  Dim files As Object
- If scratch<>"" And Right(scratch,4)=".cut" Then
+ If ed.scratch<>"" And Right(ed.scratch,4)=".cut" Then
   files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
-  files.kill(ConvertToURL(scratch))
+  files.kill(ConvertToURL(ed.scratch))
  End If
- scratch=""
+ ed.scratch=""
 End Sub
 
 Private Sub writeText(fn As String,v As String)
  Dim num As Integer
  num=FreeFile
- Open scratch & "/" & fn For Output As #num
+ Open ed.scratch & "/" & fn For Output As #num
  Print #num,v
  Close #num
 End Sub
 
 Private Function readText(fn As String) As String
  Dim num As Integer,t As String,lineText As String
- If Not FileExists(scratch & "/" & fn) Then Exit Function
+ If Not FileExists(ed.scratch & "/" & fn) Then Exit Function
  num=FreeFile
- Open scratch & "/" & fn For Input As #num
+ Open ed.scratch & "/" & fn For Input As #num
  Do While Not EOF(num)
   Line Input #num,lineText
   t=t & lineText & Chr(10)
@@ -488,9 +508,9 @@ End Function
 Private Sub executeJob(job As String)
  Dim msg As String,nl As String
  nl=Chr(10)
- writeText "run","set -e" & nl & "umask 077" & nl & "cd " & quoteArg(scratch) & nl & "export LC_ALL=C" & nl & "exec 2>errors" & nl & "rm -f done" & nl & job & nl & "touch done"
- Shell("/bin/sh",0,Chr(34) & scratch & "/run" & Chr(34),True)
- If Not FileExists(scratch & "/done") Then
+ writeText "run","set -e" & nl & "umask 077" & nl & "cd " & quoteArg(ed.scratch) & nl & "export LC_ALL=C" & nl & "exec 2>errors" & nl & "rm -f done" & nl & job & nl & "touch done"
+ Shell("/bin/sh",0,Chr(34) & ed.scratch & "/run" & Chr(34),True)
+ If Not FileExists(ed.scratch & "/done") Then
   msg=Replace(readText("errors"),Chr(10)," ")
   If msg="" Then msg="Could not run FFmpeg. Check local tools and paths."
   refuse(Left(msg,132))
@@ -501,15 +521,15 @@ End Sub
 Private Function addSource(pathText As String) As Long
  Dim j As Long,p As String,s As String,n As Long,v As Long,a As Long,parts As Variant,probe As String
  On Error GoTo skipped
- failure=""
+ ed.failure=""
  p=localPath(pathText)
  If Not FileExists(p) Then refuse("Source file missing. Check the path in Studio.")
  For j=1 To 32
-  If media(j)(0)=p Then
+  If ed.media(j)(0)=p Then
    addSource=-j
    Exit Function
   End If
-  If media(j)(0)="" Then Exit For
+  If ed.media(j)(0)="" Then Exit For
  Next
  If j>32 Then refuse("All 32 bin slots are in use.")
  workspace
@@ -522,20 +542,20 @@ Private Function addSource(pathText As String) As Long
  If n<1 Or (a=0 And v=0) Then refuse("Select an audio or video file with a known duration.")
  parts=Split(p,"/")
  On Error GoTo 0
- If Not pending Then remember
- band(db,0,j+50,6,1).setDataArray(Array(Array(p,parts(UBound(parts)),CDbl(n),CDbl(v),CDbl(a),CDbl(0))))
+ If Not ed.pending Then remember
+ band(ed.db,0,j+50,6,1).setDataArray(Array(Array(p,parts(UBound(parts)),CDbl(n),CDbl(v),CDbl(a),CDbl(0))))
  readProject
  addSource=j
  Exit Function
 skipped:
- If failure="" Then failure=Error$
+ If ed.failure="" Then ed.failure=Error$
  addSource=0
 End Function
 
 Private Function importSource(batch As Boolean) As String
  Dim j As Long,chosen As Long,added As Long,known As Long,miss As Long,it As Variant,p As String,msg As String
  If batch Then
-  For Each it In Split(queuedFiles,Chr(10))
+  For Each it In Split(ed.queuedFiles,Chr(10))
    If it<>"" And Left(it,1)<>"#" Then
     p=localURI(CStr(it))
     j=0
@@ -552,37 +572,37 @@ Private Function importSource(batch As Boolean) As String
    End If
   Next
   If chosen=0 Then
-   If failure="" Then failure="Drop local video or audio files on MEDIA BIN."
-   refuse(failure)
+   If ed.failure="" Then ed.failure="Drop local video or audio files on MEDIA BIN."
+   refuse(ed.failure)
   End If
-  cellAt(ui,6,73).String=media(chosen)(0)
+  cellAt(ed.ui,6,73).String=ed.media(chosen)(0)
   msg=added & " added, " & known & " already linked, " & miss & " skipped. "
-  If miss>0 And media(32)(0)<>"" Then msg=msg & "Bin full. "
+  If miss>0 And ed.media(32)(0)<>"" Then msg=msg & "Bin full. "
   msg=msg & "Double-click a bin row, then PLACE."
  Else
-  chosen=Abs(addSource(cellAt(ui,6,73).String))
-  If chosen=0 Then refuse(failure)
-  msg=media(chosen)(1) & "    /    " & media(chosen)(2) & " frames. Set lane and start, then double-click PLACE."
+  chosen=Abs(addSource(cellAt(ed.ui,6,73).String))
+  If chosen=0 Then refuse(ed.failure)
+  msg=ed.media(chosen)(1) & "    /    " & ed.media(chosen)(2) & " frames. Set lane and start, then double-click PLACE."
  End If
- failure=""
- cellAt(db,0,0).Value=0 : cellAt(db,1,0).Value=chosen : cellAt(db,3,0).Value=(chosen-1) \ 8
+ ed.failure=""
+ cellAt(ed.db,0,0).Value=0 : cellAt(ed.db,1,0).Value=chosen : cellAt(ed.db,3,0).Value=(chosen-1) \ 8
  readProject
  inspectClip
- pending=False
+ ed.pending=False
  importSource=msg
 End Function
 
 Private Function mediaPath(b As Long,ByRef prep As String) As String
  Dim p As String,k As Long,j As Long,cache As Object,fn As String,num As Integer
- p=media(b)(0)
+ p=ed.media(b)(0)
  If Left(p,1)="@" Then
   k=Val(Mid(p,2))
   cache=ThisComponent.Sheets.getByName("Reels")
   fn="reel" & CStr(k)
-  If Not FileExists(scratch & "/" & fn & ".b64") Then
+  If Not FileExists(ed.scratch & "/" & fn & ".b64") Then
    num=FreeFile
-   Open scratch & "/" & fn & ".b64" For Output As #num
-   For j=0 To media(b)(5)-1
+   Open ed.scratch & "/" & fn & ".b64" For Output As #num
+   For j=0 To ed.media(b)(5)-1
     Print #num,cellAt(cache,k,j).String
    Next
    Close #num
@@ -598,7 +618,7 @@ End Function
 
 Private Sub alphaFile(j As Long,offset As Long,n As Long)
  Dim files As Object,st As Object,raw() As Byte,values As Variant,k As Long,z As Variant
- values=band(cv,12+offset,j+2,n,1).getDataArray()
+ values=band(ed.cv,12+offset,j+2,n,1).getDataArray()
  ReDim raw(n-1)
  For k=0 To n-1
   z=values(0)(k)
@@ -607,7 +627,7 @@ Private Sub alphaFile(j As Long,offset As Long,n As Long)
   raw(k)=CInt(CDbl(z)*255/100)
  Next
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
- st=files.openFileWrite(ConvertToURL(scratch & "/alpha" & j))
+ st=files.openFileWrite(ConvertToURL(ed.scratch & "/alpha" & j))
  st.writeBytes(raw())
  st.closeOutput()
 End Sub
@@ -633,18 +653,18 @@ Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
   Do
    j=0 : beg=capacity
    For k=1 To 48
-    If cuts(k)(1)=tr And Not done(k) Then
-     If cuts(k)(2)<beg Then j=k : beg=cuts(k)(2)
+    If ed.cuts(k)(1)=tr And Not done(k) Then
+     If ed.cuts(k)(2)<beg Then j=k : beg=ed.cuts(k)(2)
     End If
    Next
    If j=0 Then Exit Do
    done(j)=True
-   b=cuts(j)(0) : dur=cuts(j)(4)
+   b=ed.cuts(j)(0) : dur=ed.cuts(j)(4)
    l=high(beg,fromF) : r=low(beg+dur,fromF+n)
-   v=(tr<4 And media(b)(3)=1)
-   a=(useAudio And media(b)(4)=1 And cuts(j)(5)>0)
+   v=(tr<4 And ed.media(b)(3)=1)
+   a=(useAudio And ed.media(b)(4)=1 And ed.cuts(j)(5)>0)
    If r>l And (v Or a) Then
-    ofst=l-beg : delay=l-fromF : src=cuts(j)(3)+ofst
+    ofst=l-beg : delay=l-fromF : src=ed.cuts(j)(3)+ofst
     source=mediaPath(b,prep)
     inputs=inputs & " -threads 2 -protocol_whitelist file -i " & quoteArg(source)
     lab="[" & indexIn
@@ -661,7 +681,7 @@ Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
     End If
     If a Then
      fi=overlap(j,True) : fo=overlap(j,False)
-     ad=lab & ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=" & cuts(j)(3)*2000& & ":end_sample=" & (cuts(j)(3)+dur)*2000& & ",asetpts=PTS-STARTPTS,volume=" & cuts(j)(5) & "/100"
+     ad=lab & ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=" & ed.cuts(j)(3)*2000& & ":end_sample=" & (ed.cuts(j)(3)+dur)*2000& & ",asetpts=PTS-STARTPTS,volume=" & ed.cuts(j)(5) & "/100"
      If fi>0 Then ad=ad & ",afade=t=in:ss=0:ns=" & fi*2000&
      If fo>0 Then ad=ad & ",afade=t=out:ss=" & (dur-fo)*2000& & ":ns=" & fo*2000&
      graph=graph & ad & ",atrim=start_sample=" & ofst*2000& & ":end_sample=" & (ofst+r-l)*2000& & ",asetpts=PTS-STARTPTS,adelay=" & delay*2000& & "S:all=1[a" & j & "];"
@@ -696,30 +716,30 @@ Private Sub paintPixels(st As Object)
   Next
   pixels(y)=rowData()
  Next
- band(ui,12,3,288,54).setDataArray(pixels())
+ band(ed.ui,12,3,288,54).setDataArray(pixels())
 End Sub
 
 Private Sub monitor(play As Boolean)
  Dim st As Object,files As Object,n As Long,k As Long,started As Double,elapsed As Double,goal As Long,original As Long
- n=1 : original=pos
+ n=1 : original=ed.pos
  If play Then
-  If pos>=span Then refuse("Move the playhead inside the sequence.")
-  n=low(72,span-pos)
-  renderCut pos,n,"play",""
+  If ed.pos>=ed.span Then refuse("Move the playhead inside the sequence.")
+  n=low(72,ed.span-ed.pos)
+  renderCut ed.pos,n,"play",""
  Else
-  renderCut pos,1,"still",""
+  renderCut ed.pos,1,"still",""
  End If
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
- st=files.openFileRead(ConvertToURL(scratch & "/frame.rgb"))
+ st=files.openFileRead(ConvertToURL(ed.scratch & "/frame.rgb"))
  If play Then
-  Shell("/bin/sh",0,"-c " & Chr(34) & "ffplay -loglevel quiet -nodisp -autoexit -i " & quoteArg(scratch & "/sound.wav") & Chr(34),False)
+  Shell("/bin/sh",0,"-c " & Chr(34) & "ffplay -loglevel quiet -nodisp -autoexit -i " & quoteArg(ed.scratch & "/sound.wav") & Chr(34),False)
  End If
  started=CDbl(GetSystemTicks())
  Do
   paintPixels st
-  pos=original+k
-  cellAt(ui,117,2).String=stamp(pos)
-  cellAt(ui,5,61).Value=pos
+  ed.pos=original+k
+  cellAt(ed.ui,117,2).String=stamp(ed.pos)
+  cellAt(ed.ui,5,61).Value=ed.pos
   If play Then drawMain
   If k>=n-1 Then Exit Do
   ThisComponent.unlockControllers()
@@ -735,7 +755,7 @@ Private Sub monitor(play As Boolean)
  Loop
  st.closeInput()
  If play Then
-  cellAt(db,2,0).Value=pos
+  cellAt(ed.db,2,0).Value=ed.pos
   drawMain
   marker
  End If
@@ -771,7 +791,7 @@ End Sub
 Sub Detach(Optional eventData)
  On Error Resume Next
  If dropReady Then dropTarget.removeDropTargetListener(dropListener)
- dropReady=False : fileDrag=False : queuedFiles=""
+ dropReady=False : fileDrag=False
  dropListener=Nothing : dropTarget=Nothing : dropWindow=Nothing
 End Sub
 
@@ -784,6 +804,7 @@ Private Function uriFlavor(item As Variant) As Boolean
 End Function
 
 Sub BinFiles_dragEnter(ev)
+ EnableReschedule False
  Dim item As Variant
  fileDrag=False
  If ThisComponent.CurrentController.ActiveSheet.Name<>"Studio" Then Exit Sub
@@ -797,14 +818,17 @@ Sub BinFiles_dragEnter(ev)
 End Sub
 
 Sub BinFiles_dragOver(ev)
+ EnableReschedule False
  If fileDrag Then ev.Context.acceptDrag(1)
 End Sub
 
 Sub BinFiles_dropActionChanged(ev)
+ EnableReschedule False
  If fileDrag Then ev.Context.acceptDrag(1)
 End Sub
 
 Sub BinFiles_dragExit(ev)
+ EnableReschedule False
  fileDrag=False
 End Sub
 
@@ -845,44 +869,45 @@ Private Function uriText(raw As Variant) As String
 End Function
 
 Sub BinFiles_drop(ev)
- Dim item As Variant,source As Object,types As Variant,ok As Boolean
+ ' Keep the native drop alive until we have our own copy of the URI list.
+ EnableReschedule False
+ Dim item As Variant,source As Object,ok As Boolean
  On Error GoTo badDrop
- If Not fileDrag Then Exit Sub
+ If Not fileDrag Then GoTo done
  fileDrag=False
- source=ev.Transferable
- types=source.getTransferDataFlavors()
  ev.Context.acceptDrop(1)
- If doing Then
-  ev.Context.dropComplete(False)
-  Exit Sub
- End If
- ui=ThisComponent.Sheets.getByName("Studio")
+ If ed.doing Then GoTo reject
+ ed.ui=ThisComponent.Sheets.getByName("Studio")
  If Not overBin(ev.LocationX,ev.LocationY) Then
-  ev.Context.dropComplete(False)
   notice "CHECK","Drop files on MEDIA BIN, above the UNDO button."
-  Exit Sub
+  GoTo reject
  End If
- queuedFiles=""
- For Each item In types
+ source=ev.Transferable
+ For Each item In source.getTransferDataFlavors()
   If uriFlavor(item) Then
-   queuedFiles=uriText(source.getTransferData(item))
+   ed.queuedFiles=uriText(source.getTransferData(item))
    Exit For
   End If
  Next
- ok=(Len(queuedFiles)>0)
+ ok=(Len(ed.queuedFiles)>0)
  ev.Context.dropComplete(ok)
+ EnableReschedule True
  If ok Then
   runAction "batch",0,0
  Else
   notice "CHECK","No file paths received. Use SOURCE PATH and IMPORT."
  End If
- queuedFiles=""
+ ed.queuedFiles=""
  Exit Sub
 badDrop:
  On Error Resume Next
- queuedFiles="" : fileDrag=False
- ev.Context.dropComplete(False)
+ fileDrag=False : ed.queuedFiles=""
  notice "CHECK","Drop failed. Use SOURCE PATH and IMPORT."
+reject:
+ On Error Resume Next
+ ev.Context.dropComplete(False)
+done:
+ EnableReschedule True
 End Sub
 
 Private Function localURI(entry As String) As String
@@ -898,7 +923,7 @@ End Function
 Function ClickCell(target As Object) As Boolean
  Dim x As Long,y As Long,a As Variant,cmd As String,v As Long,w As Long
  ClickCell=True
- If doing Then Exit Function
+ If ed.doing Then Exit Function
  If Not dropReady Then Attach
  a=target.RangeAddress : x=a.StartColumn : y=a.StartRow
  If a.Sheet=1 Then
@@ -988,49 +1013,49 @@ End Function
 Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
  Dim j As Long,k As Long,t As Long,refresh As Boolean,repaint As Boolean,redraw As Boolean
  Dim result As String,dest As String,tag As String,problem As String,trapped As Boolean
- If doing Then Exit Function
- doing=True : pending=False : failure="" : scratch=""
+ If ed.doing Then Exit Function
+ ed.doing=True : ed.pending=False : ed.failure="" : ed.scratch=""
  On Error GoTo bad
- ui=ThisComponent.Sheets.getByName("Studio")
- fm=ThisComponent.Sheets.getByName("Frames")
- cv=ThisComponent.Sheets.getByName("Curves")
- db=ThisComponent.Sheets.getByName("State")
+ ed.ui=ThisComponent.Sheets.getByName("Studio")
+ ed.fm=ThisComponent.Sheets.getByName("Frames")
+ ed.cv=ThisComponent.Sheets.getByName("Curves")
+ ed.db=ThisComponent.Sheets.getByName("State")
  ThisComponent.lockControllers()
  readProject
  tag="READY"
  result="Double-click a clip or command. Amber fields are editable. See Guide for details."
  Select Case cmd
  Case "export"
-  If span<1 Then refuse("Place a clip first.")
-  dest=localPath(cellAt(ui,6,75).String)
+  If ed.span<1 Then refuse("Place a clip first.")
+  dest=localPath(cellAt(ed.ui,6,75).String)
   If LCase(Right(dest,4))<>".mp4" Then refuse("Use an output path ending in .mp4.")
   If FileExists(dest) Then refuse("File already exists. Choose another output name.")
   validate
-  notice "RENDER","Rendering " & span & " frames. Keep Calc open."
+  notice "RENDER","Rendering " & ed.span & " frames. Keep Calc open."
   ThisComponent.unlockControllers()
   Wait 40
   ThisComponent.lockControllers()
-  renderCut 0,span,"export",dest
-  tag="SAVED" : result=stamp(span) & "    /    " & dest
+  renderCut 0,ed.span,"export",dest
+  tag="SAVED" : result=stamp(ed.span) & "    /    " & dest
  Case "import","batch"
   result=importSource(cmd="batch")
   tag="LOADED"
  Case "binback","binnext"
-  If cmd="binback" Then page=high(0,page-1)
-  If cmd="binnext" Then page=low(3,page+1)
-  cellAt(db,3,0).Value=page
+  If cmd="binback" Then ed.page=high(0,ed.page-1)
+  If cmd="binnext" Then ed.page=low(3,ed.page+1)
+  cellAt(ed.db,3,0).Value=ed.page
   showBin
  Case "bin"
-  j=page*8+v+1
-  If media(j)(0)="" Then refuse("Empty bin slot. Enter a source path and double-click IMPORT.")
-  cellAt(db,1,0).Value=j
+  j=ed.page*8+v+1
+  If ed.media(j)(0)="" Then refuse("Empty bin slot. Enter a source path and double-click IMPORT.")
+  cellAt(ed.db,1,0).Value=j
   chooseClip 0
   readProject : inspectClip
   result="Set lane, start, source in and length, then double-click PLACE."
  Case "lane"
-  cellAt(ui,303,9).Value=w
-  cellAt(ui,309,9).Value=pos
-  result="Lane " & w & " at frame " & pos & ". PLACE a copy or APPLY to move the selected clip."
+  cellAt(ed.ui,303,9).Value=w
+  cellAt(ed.ui,309,9).Value=ed.pos
+  result="Lane " & w & " at frame " & ed.pos & ". PLACE a copy or APPLY to move the selected clip."
  Case "init","undo","clear","place","apply","rip","lift","split","in","out","fade"
   If cmd="undo" Then
    restore
@@ -1043,43 +1068,43 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
   inspectClip
   redraw=True : repaint=True
  Case Else
-  t=pos
+  t=ed.pos
   Select Case cmd
   Case "go"
    t=dataEntry(5,61,0,capacity-1,"Frame")
   Case "prev"
-   t=pos-1
+   t=ed.pos-1
   Case "next"
-   t=pos+1
+   t=ed.pos+1
   Case "home"
    t=0
   Case "end"
-   t=span-1
+   t=ed.span-1
   Case "back"
-   t=((pos \ 288)-1)*288
+   t=((ed.pos \ 288)-1)*288
   Case "forward"
-   t=((pos \ 288)+1)*288
+   t=((ed.pos \ 288)+1)*288
   Case "main","ruler"
-   t=(pos \ 288)*288+v
+   t=(ed.pos \ 288)*288+v
   Case "track"
    t=v
-   ThisComponent.CurrentController.setActiveSheet(ui)
-   ThisComponent.CurrentController.select(cellAt(ui,5,61))
+   ThisComponent.CurrentController.setActiveSheet(ed.ui)
+   ThisComponent.CurrentController.select(cellAt(ed.ui,5,61))
   End Select
-  pos=high(0,low(capacity-1,t))
-  cellAt(db,2,0).Value=pos
+  ed.pos=high(0,low(capacity-1,t))
+  cellAt(ed.db,2,0).Value=ed.pos
   If w>0 Then
-   k=atFrame(w,pos)
+   k=atFrame(w,ed.pos)
    chooseClip k
    inspectClip
    If k=0 Then
-    cellAt(ui,303,9).Value=w
+    cellAt(ed.ui,303,9).Value=w
     result="Empty frame. Set length and double-click PLACE."
    Else
-    result="Clip " & two(k) & "    /    Source frame " & (pos-cuts(k)(2)+cuts(k)(3)) & "    /    " & media(binId)(1)
+    result="Clip " & two(k) & "    /    Source frame " & (ed.pos-ed.cuts(k)(2)+ed.cuts(k)(3)) & "    /    " & ed.media(ed.binId)(1)
    End If
-  ElseIf sel=0 Then
-   cellAt(ui,309,9).Value=pos
+  ElseIf ed.sel=0 Then
+   cellAt(ed.ui,309,9).Value=ed.pos
   End If
   redraw=True : repaint=True
  End Select
@@ -1092,14 +1117,14 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
  runAction=True
  GoTo finish
 bad:
- problem=failure
+ problem=ed.failure
  If problem="" Then problem="Calc " & Err & " at " & Erl & "   " & Error$
  On Error Resume Next
- If pending Then restore
+ If ed.pending Then restore
  notice "CHECK",problem
 finish:
  On Error Resume Next
  cleanUp
  ThisComponent.unlockControllers()
- doing=False
+ ed.doing=False
 End Function
