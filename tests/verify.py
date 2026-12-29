@@ -111,9 +111,19 @@ def structure(workbook):
         assert archive.testzip() is None
         module = ET.fromstring(archive.read("Basic/Standard/Studio.xml")).text
         assert module == (ROOT / "src" / "Studio.bas").read_text(encoding="utf-8")
-        # The video stack and crossfades must stay in Basic.
-        for video_filter in ("alphamerge", "overlay=", "blend=", "xfade="):
-            assert video_filter not in module, video_filter
+        # Both compositing and soundtrack mixing belong to Basic.
+        for effect in (
+            "alphamerge",
+            "overlay=",
+            "blend=",
+            "xfade=",
+            "amix=",
+            "afade=",
+            "volume=",
+            "adelay=",
+            "acrossfade=",
+        ):
+            assert effect not in module, effect
         xml = archive.read("content.xml")
         assert xml.count(b"Standard.Studio.ClickCell?") == 2
         assert b"Standard.Studio.Attach?" in xml
@@ -517,6 +527,9 @@ def run(d, doc):
         assert e < 4
 
     comp(24, original)
+    assert s.getCellByPosition(195, 2).String == "PROOF 720p"
+    press(195, 2)
+    comp(24, pixels(s))
     for i in [0, 107, 109, 120, 131, 132, 169, 170, 191, 207, 229, 230, 239]:
         seek(i)
         comp(i, pixels(s))

@@ -22,6 +22,10 @@ Private Type EditorState
  failure As String
  scratch As String
  queuedFiles As String
+ clipped As Long
+ aviOut As Object
+ aviAudio As Object
+ aviFrames As Long
 End Type
 Private ed As EditorState
 
@@ -477,6 +481,7 @@ End Sub
 Private Sub cleanUp()
  On Error Resume Next
  Dim files As Object
+ If ed.aviFrames>0 Then aviClose
  If ed.scratch<>"" And Right(ed.scratch,4)=".cut" Then
   files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
   files.kill(ConvertToURL(ed.scratch))
@@ -519,7 +524,7 @@ End Sub
 
 ' Verify local media before changing the bin. Negative IDs mean already linked.
 Private Function addSource(pathText As String) As Long
- Dim j As Long,p As String,s As String,n As Long,v As Long,a As Long,parts As Variant,probe As String
+ Dim j As Long,p As String,s As String,n As Long,v As Long,a As Long,parts As Variant,probe As String,bytes As Long
  On Error GoTo skipped
  ed.failure=""
  p=localPath(pathText)
@@ -532,13 +537,17 @@ Private Function addSource(pathText As String) As Long
   If ed.media(j)(0)="" Then Exit For
  Next
  If j>32 Then refuse("All 32 bin slots are in use.")
- workspace
- probe="test -f " & quoteArg(p) & Chr(10) & "ffprobe -v error -protocol_whitelist file -show_entries stream=codec_type:format=duration -of default=nw=1 " & quoteArg(p) & " >probe"
- executeJob probe
- s=readText("probe")
- If InStr(s,"codec_type=video")>0 Then v=1
- If InStr(s,"codec_type=audio")>0 Then a=1
- If InStr(s,"duration=")>0 Then n=Int(Val(Split(s,"duration=")(1))*rate+0.5)
+ If waveData(p,bytes)>0 Then
+  a=1 : n=Int(bytes/8000+0.5)
+ Else
+  workspace
+  probe="test -f " & quoteArg(p) & Chr(10) & "ffprobe -v error -protocol_whitelist file -show_entries stream=codec_type:format=duration -of default=nw=1 " & quoteArg(p) & " >probe"
+  executeJob probe
+  s=readText("probe")
+  If InStr(s,"codec_type=video")>0 Then v=1
+  If InStr(s,"codec_type=audio")>0 Then a=1
+  If InStr(s,"duration=")>0 Then n=Int(Val(Split(s,"duration=")(1))*rate+0.5)
+ End If
  If n<1 Or (a=0 And v=0) Then refuse("Select an audio or video file with a known duration.")
  parts=Split(p,"/")
  On Error GoTo 0
@@ -798,57 +807,341 @@ Private Sub composeBatch(files As Object,batchStart As Long,n As Long,fromF As L
  Next
 End Sub
 
-' Audio still uses the sample-accurate FFmpeg mix, independently of the picture.
+Private Function readLE(buf As Variant,p As Long,n As Long) As Double
+ Dim i As Long,v As Double
+ For i=p+n-1 To p Step -1
+  v=v*256+(buf(i) And 255)
+ Next
+ readLE=v
+End Function
+
+Private Function fourCC(buf As Variant,p As Long) As String
+ Dim i As Long,s As String
+ For i=p To p+3
+  s=s & Chr(buf(i) And 255)
+ Next
+ fourCC=s
+End Function
+
+' Locate the sample payload in ordinary 48 kHz stereo PCM WAVs. Skip optional
+' chunks and alignment bytes. Other encodings go through the source decoder.
+Private Function waveData(path As String,ByRef bytes As Long) As Long
+ Dim files As Object,st As Object,buf() As Byte,p As Long,lim As Double,size As Double
+ Dim chunk As Long,kind As String,valid As Boolean
+ If LCase(Right(path,4))<>".wav" Then Exit Function
+ On Error GoTo done
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ st=files.openFileRead(ConvertToURL(path))
+ If st.readBytes(buf(),12)<>12 Then GoTo done
+ If fourCC(buf(),0)<>"RIFF" Or fourCC(buf(),8)<>"WAVE" Then GoTo done
+ lim=readLE(buf(),4,4)+8
+ If lim>st.getLength() Or lim>2147483647 Then GoTo done
+ p=12
+ For chunk=1 To 256
+  If p+8>lim Then Exit For
+  st.seek(p)
+  If st.readBytes(buf(),8)<>8 Then Exit For
+  kind=fourCC(buf(),0) : size=readLE(buf(),4,4) : p=p+8
+  If p+size>lim Then Exit For
+  If kind="fmt " And size>=16 Then
+   If st.readBytes(buf(),16)<>16 Then Exit For
+   valid=(readLE(buf(),0,2)=1 And readLE(buf(),2,2)=2 And readLE(buf(),4,4)=48000 And readLE(buf(),12,2)=4 And readLE(buf(),14,2)=16)
+  ElseIf kind="data" And valid Then
+   If size>=4 And size Mod 4=0 Then
+    bytes=CLng(size)
+    waveData=p
+   End If
+   Exit For
+  End If
+  p=p+size+(size Mod 2)
+ Next
+done:
+ On Error Resume Next
+ st.closeInput()
+End Function
+
+' One timeline frame contains 2,000 left/right pairs at 48 kHz. Each decoder
+' produces just one source. Basic positions the stream and mixes every sample.
+Private Function decodeAudio(j As Long,src As Long,n As Long,ByRef prep As String,ByRef skip As Long) As String
+ Dim source As String,cmd As String,seconds As Long
+ source=mediaPath(ed.cuts(j)(0),prep)
+ cmd="ffmpeg -nostdin -v error -n -threads 2 -protocol_whitelist file"
+ ' Always decode from the same point for a given clip. Seeking directly
+ ' to the playhead can change AAC samples relative to a full export.
+ seconds=high(0,(ed.cuts(j)(3) \ rate)-2)
+ If seconds>0 Then cmd=cmd & " -ss " & seconds
+ skip=(src-seconds*rate)*8000&
+ decodeAudio=cmd & " -i " & quoteArg(source) & " -map 0:a:0 -vn -t " & ((src-seconds*rate+n+23) \ rate) & " -ac 2 -ar 48000 -f s16le track" & j & ".pcm" & Chr(10)
+End Function
+
+' UNO reads signed bytes. Only the high byte of a PCM word carries its sign.
+Private Sub sumTrack(raw As Variant,got As Long,total() As Double,gain As Double,delta As Double)
+ Dim i As Long,k As Long,w As Double
+ w=gain
+ For i=0 To got-4 Step 4
+  total(k)=total(k)+((raw(i) And 255)+raw(i+1)*256&)*w
+  total(k+1)=total(k+1)+((raw(i+2) And 255)+raw(i+3)*256&)*w
+  k=k+2 : w=w+delta
+ Next
+End Sub
+
+' Sum in floating point first. Opposite phases can cancel even above full scale.
+Private Sub writeMix(st As Object,total() As Double)
+ Dim raw(7999) As Byte,i As Long,k As Long,q As Long
+ For i=0 To 3999
+  q=CLng(total(i))
+  If q>32767 Then
+   q=32767 : ed.clipped=ed.clipped+1
+  ElseIf q< -32768 Then
+   q=-32768 : ed.clipped=ed.clipped+1
+  End If
+  raw(k)=q And 255
+  raw(k+1)=(q And 65535) \ 256
+  k=k+2
+ Next
+ st.writeBytes(raw())
+End Sub
+
 Private Sub renderAudio(fromF As Long,n As Long)
- Dim graph As String,prep As String,inputs As String,aList As String,na As Long,j As Long,b As Long
- Dim beg As Long,dur As Long,l As Long,r As Long,ofst As Long,fi As Long,fo As Long,source As String,ad As String
- graph="anullsrc=r=48000:cl=stereo,atrim=end_sample=" & n*2000& & "[bed];"
- aList="[bed]"
+ Dim files As Object,streams(48) As Object,st As Object,prep As String,cmd As String
+ Dim first(48) As Long,last(48) As Long,skip(48) As Long,fi(48) As Long,fo(48) As Long
+ Dim paths(48) As String,leftBytes(48) As Long,header As Long
+ Dim ids(48) As Long,count As Long,j As Long,b As Long,i As Long,t As Long,src As Long,offset As Long
+ Dim active(48) As Long,tracks As Long,gain As Double,delta As Double,remain As Long
+ Dim raw() As Byte,silence(7999) As Byte,got As Long,total() As Double,passed As Boolean
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ ed.clipped=0
  For j=1 To 48
   b=ed.cuts(j)(0)
   If b>0 Then
-   beg=ed.cuts(j)(2) : dur=ed.cuts(j)(4)
-   l=high(beg,fromF) : r=low(beg+dur,fromF+n)
-   If r>l And ed.media(b)(4)=1 And ed.cuts(j)(5)>0 Then
-    ofst=l-beg
-    source=mediaPath(b,prep)
-    inputs=inputs & " -threads 2 -protocol_whitelist file -i " & quoteArg(source)
-    fi=overlap(j,True) : fo=overlap(j,False)
-    ad="[" & na & ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=" & ed.cuts(j)(3)*2000& & ":end_sample=" & (ed.cuts(j)(3)+dur)*2000& & ",asetpts=PTS-STARTPTS,volume=" & ed.cuts(j)(5) & "/100"
-    If fi>0 Then ad=ad & ",afade=t=in:ss=0:ns=" & fi*2000&
-    If fo>0 Then ad=ad & ",afade=t=out:ss=" & (dur-fo)*2000& & ":ns=" & fo*2000&
-    graph=graph & ad & ",atrim=start_sample=" & ofst*2000& & ":end_sample=" & (ofst+r-l)*2000& & ",asetpts=PTS-STARTPTS,adelay=" & (l-fromF)*2000& & "S:all=1[a" & j & "];"
-    aList=aList & "[a" & j & "]" : na=na+1
+   first(j)=high(fromF,ed.cuts(j)(2))
+   last(j)=low(fromF+n,ed.cuts(j)(2)+ed.cuts(j)(4))
+   If last(j)>first(j) And ed.media(b)(4)=1 And ed.cuts(j)(5)>0 Then
+    count=count+1 : ids(count)=j
+    src=ed.cuts(j)(3)+first(j)-ed.cuts(j)(2)
+    fi(j)=overlap(j,True) : fo(j)=overlap(j,False)
+    paths(j)=ed.media(b)(0)
+    header=waveData(paths(j),leftBytes(j))
+    If header>0 Then
+     skip(j)=header+low(leftBytes(j),src*8000&)
+     leftBytes(j)=high(0,leftBytes(j)-src*8000&)
+    Else
+     cmd=cmd & decodeAudio(j,src,last(j)-first(j),prep,skip(j))
+     paths(j)=ed.scratch & "/track" & j & ".pcm"
+     leftBytes(j)=(last(j)-first(j))*8000&
+    End If
    End If
   End If
  Next
- writeText "audio",graph & aList & "amix=inputs=" & (na+1) & ":duration=first:normalize=0[aout]"
- executeJob prep & "ffmpeg -nostdin -v error -n -filter_complex_threads 2" & inputs & " -filter_complex_script audio -map '[aout]' -c:a pcm_s16le sound.wav"
+ If cmd<>"" Then executeJob prep & cmd
+ For i=1 To count
+  j=ids(i)
+  streams(j)=files.openFileRead(ConvertToURL(paths(j)))
+  streams(j).seek(low(skip(j),streams(j).getLength()))
+ Next
+ st=files.openFileWrite(ConvertToURL(ed.scratch & "/mix.pcm"))
+ For t=fromF To fromF+n-1
+  If ed.doing And n>72 And (t-fromF) Mod 48=0 Then
+   notice "MIX","Basic stereo mix    /    frame " & (t-fromF+1) & " of " & n
+   ThisComponent.unlockControllers()
+   Wait 1
+   ThisComponent.lockControllers()
+  End If
+  tracks=0
+  For i=1 To count
+   j=ids(i)
+   If t>=first(j) And t<last(j) Then
+    tracks=tracks+1 : active(tracks)=j
+   End If
+  Next
+  If tracks=0 Then
+   st.writeBytes(silence())
+  Else
+   passed=False
+   For i=1 To tracks
+    j=active(i)
+    offset=t-ed.cuts(j)(2) : remain=ed.cuts(j)(4)-offset
+    gain=ed.cuts(j)(5)/100 : delta=0
+    ' The ramp belongs to the clip, even if playback starts mid-dissolve.
+    If offset<fi(j) Then
+     delta=gain/(fi(j)*2000&)
+     gain=gain*offset/fi(j)
+    ElseIf remain<=fo(j) Then
+     delta=-gain/(fo(j)*2000&)
+     gain=gain*remain/fo(j)
+    End If
+    got=0
+    If leftBytes(j)>0 Then
+     got=streams(j).readBytes(raw(),low(8000,leftBytes(j)))
+     leftBytes(j)=leftBytes(j)-got
+    End If
+    If tracks=1 And gain=1 And delta=0 And got=8000 Then
+     st.writeBytes(raw())
+     passed=True
+    Else
+     If i=1 Then
+      ReDim total(3999)
+     End If
+     If got>0 Then sumTrack raw(),got,total(),gain,delta
+    End If
+   Next
+   If Not passed Then writeMix st,total()
+  End If
+ Next
+ st.closeOutput()
+ For i=1 To count
+  streams(ids(i)).closeInput()
+ Next
+End Sub
+
+' Write a standard stereo PCM WAV without encoding or processing the mix again.
+Private Sub writeWave(n As Long)
+ Dim files As Object,st As Object,src As Object,raw() As Byte,bytes As Long,k As Long
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ bytes=n*8000&
+ src=files.openFileRead(ConvertToURL(ed.scratch & "/mix.pcm"))
+ st=files.openFileWrite(ConvertToURL(ed.scratch & "/sound.wav"))
+ writeWords st,Array("RIFF",bytes+36,"WAVE","fmt ",16,1+2*65536,48000,192000,4+16*65536,"data",bytes)
+ Do While bytes>0
+  k=low(bytes,64000)
+  If src.readBytes(raw(),k)<>k Then refuse("Incomplete stereo mix.")
+  st.writeBytes(raw())
+  bytes=bytes-k
+ Loop
+ st.closeOutput()
+ src.closeInput()
+End Sub
+
+Private Sub publishFile(fn As String,dest As String)
+ executeJob "mv -nT -- " & quoteArg(fn) & " " & quoteArg(dest) & Chr(10) & "if test -e " & quoteArg(fn) & "; then echo 'Output already exists.' >&2; exit 1; fi"
+End Sub
+
+' Classic AVI with one I420 image and 2,000 stereo PCM samples per frame.
+' 324-byte header, 1,390,416 bytes per pair, then idx1 (8 + 32 per pair).
+Private Sub aviCheck(n As Long)
+ If n<1 Or n>1544 Then refuse("Uncompressed AVI supports 1 to 1544 frames (about 64 s). Use MP4 for longer edits.")
+End Sub
+
+' Four-character identifiers and little-endian DWORDs share 4-byte slots.
+Private Sub writeWords(st As Object,values As Variant)
+ Dim buf() As Byte,p As Long,k As Long,v As Variant,d As Long
+ ReDim buf((UBound(values)+1)*4-1)
+ For Each v In values
+  If VarType(v)=8 Then
+   For k=1 To 4
+    buf(p)=Asc(Mid(v,k,1)) : p=p+1
+   Next
+  Else
+   d=CLng(v)
+   For k=1 To 4
+    buf(p)=d And 255 : p=p+1
+    If d>=0 Then d=d \ 256
+   Next
+  End If
+ Next
+ st.writeBytes(buf())
+End Sub
+
+Private Sub aviStart(n As Long)
+ Dim files As Object,videoSize As Long,rect As Long
+ aviCheck n
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ ed.aviFrames=n
+ ed.aviAudio=files.openFileRead(ConvertToURL(ed.scratch & "/mix.pcm"))
+ If ed.aviAudio.getLength()<>n*8000& Then refuse("Audio length does not match the AVI timeline.")
+ ed.aviOut=files.openFileWrite(ConvertToURL(ed.scratch & "/movie.avi"))
+ videoSize=1382400 : rect=1280+720*65536
+ writeWords ed.aviOut,Array("RIFF",324+n*1390448,"AVI ","LIST",292,"hdrl")
+ writeWords ed.aviOut,Array("avih",56,41667,1390416*24,0,272,n,0,2,videoSize,1280,720,0,0,0,0)
+ writeWords ed.aviOut,Array("LIST",116,"strl","strh",56,"vids","I420",0,0,0,1,24,0,n,videoSize,-1,0,0,rect)
+ writeWords ed.aviOut,Array("strf",40,40,1280,720,1+12*65536,"I420",videoSize,0,0,0,0)
+ writeWords ed.aviOut,Array("LIST",92,"strl","strh",56,"auds",0,0,0,0,4,192000,0,n*2000&,8000,-1,4,0,0)
+ writeWords ed.aviOut,Array("strf",16,1+2*65536,48000,192000,4+16*65536)
+ writeWords ed.aviOut,Array("LIST",4+n*1390416,"movi")
+End Sub
+
+Private Sub aviAppend(batchStart As Long,length As Long)
+ Dim files As Object,src As Object,k As Long,i As Long,buf() As Byte
+ files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
+ For k=0 To length-1
+  If k Mod 12=0 Then renderProgress batchStart+k,ed.aviFrames
+  src=files.openFileRead(ConvertToURL(framePath("out",k)))
+  writeWords ed.aviOut,Array("00db",1382400)
+  For i=1 To 24
+   If src.readBytes(buf(),57600)<>57600 Then refuse("Incomplete image for AVI frame " & (batchStart+k))
+   ed.aviOut.writeBytes(buf())
+  Next
+  src.closeInput()
+  writeWords ed.aviOut,Array("01wb",8000)
+  If ed.aviAudio.readBytes(buf(),8000)<>8000 Then refuse("Incomplete audio for AVI frame " & (batchStart+k))
+  ed.aviOut.writeBytes(buf())
+ Next
+End Sub
+
+Private Sub aviFinish(dest As String)
+ Dim k As Long,offset As Long
+ writeWords ed.aviOut,Array("idx1",ed.aviFrames*32&)
+ ' Offsets start at the movi identifier. Every I420 frame can be sought independently.
+ offset=4
+ For k=1 To ed.aviFrames
+  writeWords ed.aviOut,Array("00db",16,offset,1382400,"01wb",16,offset+1382408,8000)
+  offset=offset+1390416
+ Next
+ ed.aviAudio.closeInput()
+ ed.aviOut.closeOutput()
+ ed.aviAudio=Nothing : ed.aviOut=Nothing
+ If FileLen(ed.scratch & "/movie.avi")<>332+ed.aviFrames*1390448 Then refuse("AVI file is incomplete.")
+ publishFile "movie.avi",dest
+End Sub
+
+Private Sub aviClose()
+ On Error Resume Next
+ ed.aviAudio.closeInput()
+ ed.aviOut.closeOutput()
+ ed.aviAudio=Nothing : ed.aviOut=Nothing
 End Sub
 
 Private Sub renderCut(fromF As Long,n As Long,mode As String,dest As String)
  Dim files As Object,order(48) As Long,curves(48) As Variant,count As Long,batchStart As Long,length As Long
- Dim chunks As String,chunk As String,full As Boolean,cmd As String
+ Dim chunks As String,chunk As String,full As Boolean,cmd As String,avi As Boolean
  workspace
  ThisComponent.calculateAll()
  files=CreateUnoService("com.sun.star.ucb.SimpleFileAccess")
  full=(mode="export")
+ avi=(full And LCase(Right(dest,4))=".avi")
+ If mode="wave" Then
+  renderAudio fromF,n
+  writeWave n
+  publishFile "sound.wav",dest
+  Exit Sub
+ End If
  count=videoStack(fromF,n,order(),curves())
+ If mode="proof" Then
+  composeBatch files,fromF,1,fromF,True,order(),count,curves()
+  Exit Sub
+ End If
  If mode<>"still" Then renderAudio fromF,n
+ If mode="play" Then writeWave n
+ If avi Then aviStart n
  For batchStart=fromF To fromF+n-1 Step 96
   length=low(96,fromF+n-batchStart)
   If full Then renderProgress batchStart,n
   composeBatch files,batchStart,length,fromF,full,order(),count,curves()
-  If full Then
+  If avi Then
+   aviAppend batchStart,length
+   executeJob "rm -f layer*.raw out*.raw"
+  ElseIf full Then
    chunk="part" & batchStart & ".mp4"
    chunks=chunks & "file " & chunk & Chr(10)
    cmd="ffmpeg -nostdin -v error -n -f image2 -c:v rawvideo -pixel_format yuv420p -video_size 1280x720 -framerate 24 -start_number 0 -i out%04d.raw -c:v libx264 -threads 4 -preset veryfast -crf 17 " & chunk
    executeJob cmd & Chr(10) & "rm -f layer*.raw out*.raw"
   End If
  Next
- If full Then
+ If avi Then
+  aviFinish dest
+ ElseIf full Then
   writeText "parts",chunks
-  executeJob "ffmpeg -nostdin -v error -n -f concat -safe 1 -i parts -i sound.wav -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart -f mp4 " & quoteArg(dest)
+  executeJob "ffmpeg -nostdin -v error -n -f concat -safe 1 -i parts -f s16le -ar 48000 -ac 2 -i mix.pcm -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart -f mp4 " & quoteArg(dest)
  End If
 End Sub
 
@@ -862,12 +1155,62 @@ Private Function channel(v As Double) As Double
  End If
 End Function
 
+' Read one planar 1280x720 YUV420 frame. Return 96x54 YUV444 in monitor order.
+' With coordinates in thirds of a sample, three output rows cover exactly
+' 40 luma rows or 20 chroma rows. Only the edge samples get fractional weights.
+Private Function scalePreview(st As Object) As Variant
+ Dim result(15551) As Byte,src() As Byte,tmp(95,39) As Long
+ Dim lo(95) As Long,hi(95) As Long,leftW(95) As Long,rightW(95) As Long
+ Dim plane As Long,stepSize As Long,width As Long,area As Long,row As Long
+ Dim strip As Long,y As Long,x As Long,p As Long,i As Long,v As Long
+ For plane=0 To 2
+  stepSize=20
+  If plane=0 Then stepSize=40
+  width=stepSize*32 : area=stepSize*stepSize
+  For x=0 To 95
+   lo(x)=(x*stepSize) \ 3
+   hi(x)=((x+1)*stepSize-1) \ 3
+   leftW(x)=3*(lo(x)+1)-x*stepSize
+   rightW(x)=(x+1)*stepSize-3*hi(x)
+  Next
+  For strip=0 To 17
+   If st.readBytes(src(),width*stepSize)<>width*stepSize Then refuse("Incomplete 720p video frame.")
+   For y=0 To stepSize-1
+    row=width*y
+    For x=0 To 95
+     v=0
+     For i=row+lo(x)+1 To row+hi(x)-1
+      v=v+(src(i) And 255)
+     Next
+     tmp(x,y)=3*v+leftW(x)*(src(row+lo(x)) And 255)+rightW(x)*(src(row+hi(x)) And 255)
+    Next
+   Next
+   For y=0 To 2
+    For x=0 To 95
+     v=0
+     For i=lo(y)+1 To hi(y)-1
+      v=v+tmp(x,i)
+     Next
+     v=3*v+leftW(y)*tmp(x,lo(y))+rightW(y)*tmp(x,hi(y))
+     result(p)=(v+area\2) \ area
+     p=p+1
+    Next
+   Next
+  Next
+ Next
+ scalePreview=result()
+End Function
+
 ' Unpack the three 96 x 54 planes into the monitor's numeric R/G/B cells.
-Private Sub paintPixels(files As Object,k As Long)
+Private Sub paintPixels(files As Object,k As Long,proof As Boolean)
  Dim data As Variant,pixels(53) As Variant,rowData() As Variant,y As Long,x As Long,p As Long
  Dim lum As Double,u As Double,v As Double,st As Object
  st=files.openFileRead(ConvertToURL(framePath("out",k)))
- data=readSamples(st,15552)
+ If proof Then
+  data=scalePreview(st)
+ Else
+  data=readSamples(st,15552)
+ End If
  st.closeInput()
  For y=0 To 53
   ReDim rowData(287)
@@ -885,13 +1228,19 @@ Private Sub paintPixels(files As Object,k As Long)
  band(ed.ui,12,3,288,54).setDataArray(pixels())
 End Sub
 
-Private Sub monitor(play As Boolean)
+Private Sub monitor(play As Boolean,proof As Boolean)
  Dim files As Object,n As Long,k As Long,started As Double,elapsed As Double,goal As Long,original As Long
  n=1 : original=ed.pos
  If play Then
   If ed.pos>=ed.span Then refuse("Move the playhead inside the sequence.")
   n=low(72,ed.span-ed.pos)
   renderCut ed.pos,n,"play",""
+ ElseIf proof Then
+  notice "PROOF","Compositing at 1280 × 720 and scaling in Basic. Allow several seconds."
+  ThisComponent.unlockControllers()
+  Wait 20
+  ThisComponent.lockControllers()
+  renderCut ed.pos,1,"proof",""
  Else
   renderCut ed.pos,1,"still",""
  End If
@@ -901,7 +1250,7 @@ Private Sub monitor(play As Boolean)
  End If
  started=CDbl(GetSystemTicks())
  Do
-  paintPixels files,k
+  paintPixels files,k,proof
   ed.pos=original+k
   cellAt(ed.ui,117,2).String=stamp(ed.pos)
   cellAt(ed.ui,5,61).Value=ed.pos
@@ -1098,6 +1447,8 @@ Function ClickCell(target As Object) As Boolean
   Select Case y
   Case 0
    If x>=300 Then cmd="export"
+  Case 2
+   If x>=195 And x<300 Then cmd="proof"
   Case 3 To 56
    If x<12 Then
     If y<43 Then
@@ -1177,7 +1528,7 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
  Dim j As Long,k As Long,t As Long,refresh As Boolean,repaint As Boolean,redraw As Boolean
  Dim result As String,dest As String,tag As String,problem As String,trapped As Boolean
  If ed.doing Then Exit Function
- ed.doing=True : ed.pending=False : ed.failure="" : ed.scratch=""
+ ed.doing=True : ed.pending=False : ed.failure="" : ed.scratch="" : ed.clipped=0
  On Error GoTo bad
  ed.ui=ThisComponent.Sheets.getByName("Studio")
  ed.fm=ThisComponent.Sheets.getByName("Frames")
@@ -1191,14 +1542,24 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
  Case "export"
   If ed.span<1 Then refuse("Place a clip first.")
   dest=localPath(cellAt(ed.ui,6,75).String)
-  If LCase(Right(dest,4))<>".mp4" Then refuse("Use an output path ending in .mp4.")
+  Select Case LCase(Right(dest,4))
+  Case ".avi"
+   aviCheck ed.span
+  Case ".mp4",".wav"
+  Case Else
+   refuse("Use an output path ending in .mp4, .avi or .wav.")
+  End Select
   If FileExists(dest) Then refuse("File already exists. Choose another output name.")
   validate
   notice "RENDER","Rendering " & ed.span & " frames. Keep Calc open."
   ThisComponent.unlockControllers()
   Wait 40
   ThisComponent.lockControllers()
-  renderCut 0,ed.span,"export",dest
+  If LCase(Right(dest,4))=".wav" Then
+   renderCut 0,ed.span,"wave",dest
+  Else
+   renderCut 0,ed.span,"export",dest
+  End If
   tag="SAVED" : result=stamp(ed.span) & "    /    " & dest
  Case "import","batch"
   result=importSource(cmd="batch")
@@ -1275,7 +1636,9 @@ Private Function runAction(cmd As String,v As Long,w As Long) As Boolean
   drawMain
   marker
  End If
- If repaint Then monitor (cmd="play")
+ If repaint Then Call monitor(cmd="play",cmd="proof")
+ If cmd="proof" Then result="720p proof scaled to 96 × 54 in Basic. Double-click VIEW for a fast preview."
+ If ed.clipped>0 Then result="Clipped " & ed.clipped & " samples. Lower gain.    /    " & result
  notice tag,result
  runAction=True
  GoTo finish
